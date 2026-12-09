@@ -117,7 +117,9 @@ def inspect_integration_status(api_key_override: str = "") -> dict[str, Any]:
     cc_repo = locate_claude_code_repo()
     sdk_mod, sdk_src = load_deepseek_harness_sdk()
     dsh_bin, launch_args, bin_state = resolve_dsh_executable()
-    has_key = bool(api_key_override or os.environ.get("DEEPSEEK_API_KEY") or config.LLM_API_KEY)
+    has_key = bool(os.environ.get("DEEPSEEK_API_KEY"))
+    if config.SA_WORKER_BACKEND != "harness":
+        has_key = has_key or bool(api_key_override or config.LLM_API_KEY)
 
     return {
         "framework": "DeepSeek Harness (Cordis All-Plugin Architecture)",
@@ -161,6 +163,7 @@ class SocDeepSeekHarnessRunner:
         model: str = "deepseek-v4-flash",
     ):
         self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or config.LLM_API_KEY
+        self.review_base_url = base_url or os.environ.get("DEEPSEEK_BASE_URL")
         self.base_url = base_url or os.environ.get("DEEPSEEK_BASE_URL") or config.LLM_BASE_URL
         self.model = model
 
@@ -209,7 +212,7 @@ class SocDeepSeekHarnessRunner:
                 dsh_home=home,
                 env={"DSH_TELEMETRY_DISABLED": "1"},
                 api_key=self.api_key,
-                base_url=self.base_url,
+                base_url=self.review_base_url,
                 max_tokens=2048,
                 initialize_timeout_seconds=20.0,
                 request_timeout_seconds=45.0,

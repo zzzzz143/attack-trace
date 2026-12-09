@@ -82,7 +82,7 @@ def configure_runtime_llm(
 def get_runtime_llm_status() -> dict[str, Any]:
     api_key = RUNTIME_LLM_CONFIG.get("api_key") or ""
     if config.SA_WORKER_BACKEND == "harness":
-        engine_mode = ("DeepSeek Harness 证据研判" if os.environ.get("DEEPSEEK_API_KEY") or api_key
+        engine_mode = ("DeepSeek Harness 证据研判" if os.environ.get("DEEPSEEK_API_KEY")
                        else "规则取证（Harness 待配置模型）")
     else:
         engine_mode = "LLM Function-Calling ReAct" if api_key else "Autonomous Policy ReAct (无Key零幻觉模式)"
@@ -288,14 +288,14 @@ class TicketWorker:
     def _review_with_harness(self, ticket_id: str, evidence: str) -> str:
         from dsh_integration.harness_bridge import SocDeepSeekHarnessRunner
 
-        api_key = os.environ.get("DEEPSEEK_API_KEY") or RUNTIME_LLM_CONFIG.get("api_key")
+        api_key = os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
             return ""
         try:
             runner = SocDeepSeekHarnessRunner(
                 api_key=api_key,
-                base_url=os.environ.get("DEEPSEEK_BASE_URL") or RUNTIME_LLM_CONFIG["base_url"],
-                model=os.environ.get("DSH_MODEL") or RUNTIME_LLM_CONFIG["model"],
+                base_url=os.environ.get("DEEPSEEK_BASE_URL") or "",
+                model=os.environ.get("DSH_MODEL") or "deepseek-v4-flash",
             )
             prompt = (
                 "请复核下面由取证工具生成的工单材料。用简短中文列出证据支持的判断和仍待核实之处。"
