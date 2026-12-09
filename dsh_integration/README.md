@@ -30,3 +30,8 @@
 
 ### 方式二：在本项目自带可视化大屏 (`http://127.0.0.1:5050`) 中协同使用
 - 本项目的 `web_platform.py` 已内置 `super_agent/` 运行时与 `harness_bridge.py` 状态检测；配置 `DEEPSEEK_API_KEY` / `LLM_API_KEY` 后，即可在大屏的 `🤖 Super-Agent 协同中枢` 中进行多轮对话派单与 P0 契约审批。
+## Super-Agent 工单研判
+
+设置 `SA_WORKER_BACKEND=harness` 后，工单仍由项目 Worker 收集证据，再交给 Harness 复核。研判使用单独的 `soc-review.patch.yml`，关闭文件和终端工具。工单归属及审批状态由现有 Watchdog 核验。模型凭据可用网页配置，也可通过 `DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL` 和 `DSH_MODEL` 配置。缺少凭据或 SDK 调用失败时，工单保留内置 Worker 的结论。
+
+GPU 的研判配置已验证 `deepseek-harness-sdk==0.2.3a3` 及其同版本运行时。使用私有 SSH 转发时，安装 `requests-unixsocket`，并设置 `CH_SOCKET`、`CH2_SOCKET`、`DB_SOCKET`。

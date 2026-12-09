@@ -151,14 +151,32 @@ def ch(sql: str, timeout: float | None = None) -> list[list[str]]:
         return _ch_ungated(sql, timeout=timeout)
 
 
+def clickhouse_post(url: str, unix_socket: str = "", **kwargs: Any) -> requests.Response:
+    if not unix_socket:
+        return requests.post(url, **kwargs)
+
+    from urllib.parse import quote, urlsplit
+
+    import requests_unixsocket
+
+    endpoint = urlsplit(url)
+    address = f"http+unix://{quote(unix_socket, safe='')}{endpoint.path or '/'}"
+    if endpoint.query:
+        address += f"?{endpoint.query}"
+    with requests_unixsocket.Session() as session:
+        session.trust_env = False
+        return session.post(address, **kwargs)
+
+
 def _ch_ungated(sql: str, timeout: float | None = None) -> list[list[str]]:
     sql = sql.strip().rstrip(";")
     guard_sql(sql)
     timeout = timeout or config.CH_TIMEOUT
     started = datetime.now()
     try:
-        resp = requests.post(
+        resp = clickhouse_post(
             config.CH_URL,
+            config.CH_SOCKET,
             params={"user": config.CH_USER, "password": config.CH_PASS},
             data=sql.encode("utf-8"),
             timeout=timeout,
@@ -210,8 +228,9 @@ def _ch2_ungated(sql: str, timeout: float | None = None) -> list[list[str]]:
     timeout = timeout or config.CH2_TIMEOUT
     started = datetime.now()
     try:
-        resp = requests.post(
+        resp = clickhouse_post(
             config.CH2_URL,
+            config.CH2_SOCKET,
             params={"user": config.CH2_USER, "password": config.CH2_PASS},
             data=sql.encode("utf-8"),
             timeout=timeout,
@@ -1919,6 +1938,7 @@ def maria():
             charset="utf8mb4",
             connect_timeout=8,
             read_timeout=60,
+            **({"unix_socket": config.DB_SOCKET} if config.DB_SOCKET else {}),
         )
         yield conn.cursor()
     except pymysql.MySQLError as exc:

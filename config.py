@@ -62,6 +62,7 @@ def _float(name: str, default: float) -> float:
 # ClickHouse（日志/流量侧）
 # --------------------------------------------------------------------------
 CH_URL = _str("CH_URL", "http://127.0.0.1:18001")
+CH_SOCKET = _str("CH_SOCKET", "")
 CH_USER = _str("CH_USER", "default")
 CH_PASS = _str("CH_PASS", "")
 CH_EXPORT_PASS = _str("CH_EXPORT_PASS", "") or CH_PASS
@@ -75,6 +76,7 @@ CH_TIMEOUT = _float("CH_TIMEOUT", 120.0)
 # 服务器这类没有登录账号的资产，认证库查不到，只能靠它定位到物理位置。
 # 一般通过 SSH 隧道暴露到本地：ssh -N -L 127.0.0.1:18002:127.0.0.1:8123 user@host -p 2023
 CH2_URL = _str("CH2_URL", "http://127.0.0.1:18002")
+CH2_SOCKET = _str("CH2_SOCKET", "")
 CH2_USER = _str("CH2_USER", "default")
 CH2_PASS = _str("CH2_PASS", "")
 CH2_TIMEOUT = _float("CH2_TIMEOUT", 90.0)
@@ -87,6 +89,7 @@ DEVICE_WINDOW_HOURS = _int("DEVICE_WINDOW_HOURS", 6)
 # --------------------------------------------------------------------------
 DB_HOST = _str("DB_HOST", "127.0.0.1")
 DB_PORT = _int("DB_PORT", 13306)
+DB_SOCKET = _str("DB_SOCKET", "")
 DB_USER = _str("DB_USER", "trace_user")
 DB_PASS = _str("DB_PASS", "")
 DB_NAME = _str("DB_NAME", "radiusview")
@@ -489,6 +492,7 @@ SCHED_RETENTION_ENABLED = _bool("SCHED_RETENTION_ENABLED", False)
 SCHED_REPORT_RETENTION_DAYS = _int("SCHED_REPORT_RETENTION_DAYS", 90)
 SCHED_STATE_RETENTION_DAYS = _int("SCHED_STATE_RETENTION_DAYS", 180)
 LLM_API_KEY = _str("LLM_API_KEY", "")
+SA_WORKER_BACKEND = _str("SA_WORKER_BACKEND", "openai").strip().lower()
 LLM_BASE_URL = _str("LLM_BASE_URL", "https://api.llm.ustc.edu.cn/v1/")
 LLM_MODEL = _str("LLM_MODEL", "deepseek-flash-2")
 LLM_TIMEOUT = _float("LLM_TIMEOUT", 180.0)

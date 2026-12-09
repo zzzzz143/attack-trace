@@ -16,7 +16,9 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import config
@@ -26,6 +28,8 @@ WORKSPACE_ROOT = INTEGRATION_DIR.parent
 ISOLATED_DSH_HOME = INTEGRATION_DIR / ".dsh_home"
 WEB_PATCH_PATH = INTEGRATION_DIR / "soc-provenance.patch.yml"
 SDK_PATCH_PATH = INTEGRATION_DIR / "soc-sdk.patch.yml"
+REVIEW_PATCH_PATH = INTEGRATION_DIR / "soc-review.patch.yml"
+REVIEW_RUNTIME_VERSION = "0.2.3a3"
 GUARD_PLUGIN_PATH = INTEGRATION_DIR / "plugins" / "dsh-cgnat-epistemic-guard.mjs"
 
 # Candidate paths for the user's local DeepSeek Harness & Claude-Code repositories
@@ -82,6 +86,9 @@ def load_deepseek_harness_sdk() -> tuple[Any | None, str]:
 
 def resolve_dsh_executable() -> tuple[str | None, tuple[str, ...] | None, str]:
     """Locate an executable `dsh` launcher (global `dsh` bin or built `apps/cli/lib/bin.js`)."""
+    sibling = Path(sys.executable).with_name("dsh.exe" if os.name == "nt" else "dsh")
+    if sibling.is_file():
+        return str(sibling), None, "virtualenv_dsh"
     which_dsh = shutil.which("dsh")
     if which_dsh:
         return which_dsh, None, "system_path_dsh"
@@ -182,6 +189,34 @@ class SocDeepSeekHarnessRunner:
             initialize_timeout_seconds=45.0,
             request_timeout_seconds=180.0,
         )
+
+    def review_evidence(self, prompt: str, *, session_id: str) -> str:
+        """Review evidence collected by the worker with the verified text-only profile."""
+        sdk_mod, _ = load_deepseek_harness_sdk()
+        if sdk_mod is None or not self.api_key:
+            raise RuntimeError("Harness SDK 或模型凭据未配置")
+        if version("deepseek-harness-runtime-bin") != REVIEW_RUNTIME_VERSION:
+            raise RuntimeError("当前 Harness 运行时尚未验证研判配置")
+        with TemporaryDirectory(prefix="soc-review-") as home:
+            workspace = Path(home) / "workspace"
+            workspace.mkdir()
+            cfg = sdk_mod.DeepSeekHarnessConfig(
+                provider="deepseek-official",
+                model=self.model,
+                cwd=str(workspace),
+                profile="sdk-minimal",
+                patches=(str(REVIEW_PATCH_PATH),),
+                dsh_home=home,
+                env={"DSH_TELEMETRY_DISABLED": "1"},
+                api_key=self.api_key,
+                base_url=self.base_url,
+                max_tokens=2048,
+                initialize_timeout_seconds=20.0,
+                request_timeout_seconds=45.0,
+            )
+            with sdk_mod.DeepSeekHarness(cfg) as harness:
+                result = harness.run(prompt, session_id=session_id)
+            return str(result.final_response or "").strip()[:3000]
 
     def run_turn(self, prompt: str, session_id: str = "soc-main") -> dict[str, Any]:
         sdk_mod, _ = load_deepseek_harness_sdk()
