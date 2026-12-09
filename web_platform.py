@@ -2061,11 +2061,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
       <div id="llmConfigBox" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed var(--border);">
         <div style="display:grid; grid-template-columns: 1.4fr 1fr 1.6fr auto; gap:8px; align-items:center;">
-          <input id="cfgBaseUrl" class="search-input" style="margin:0;" placeholder="API Base URL (如 https://api.llm.ustc.edu.cn/v1/)" />
+          <input id="cfgBaseUrl" class="search-input" style="margin:0;" placeholder="OpenAI 兼容 Base URL（例如 https://api.llm.ustc.edu.cn/v1/）" />
           <input id="cfgModel" class="search-input" style="margin:0;" placeholder="模型名称 (如 deepseek-flash-2)" />
-          <input id="cfgApiKey" type="password" class="search-input" style="margin:0;" placeholder="填入 API Key 即刻激活真大模型工具调用（留空则运行零幻觉自治策略引擎）" />
+          <input id="cfgApiKey" type="password" class="search-input" style="margin:0;" placeholder="模型服务 API Key" />
           <button class="btn btn-primary" onclick="saveLlmConfig()">保存生效</button>
         </div>
+        <p style="color:var(--text-3); font-size:12.5px; margin:8px 0 0;">配置在当前网页服务进程内生效。启用 Harness 时，工单研判会使用这里保存的模型服务。</p>
       </div>
     </div>
 
@@ -3229,6 +3230,7 @@ async function saveLlmConfig() {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  document.getElementById('cfgApiKey').value = '';
   document.getElementById('llmConfigBox').style.display = 'none';
   await loadSuperAgent();
   alert('推理引擎配置已更新：' + (data.llm ? data.llm.engine_mode : 'OK'));

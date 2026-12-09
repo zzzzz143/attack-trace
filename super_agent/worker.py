@@ -56,40 +56,49 @@ def configure_runtime_llm(
 ) -> dict[str, Any]:
     from urllib.parse import urlparse
 
-    old_host = urlparse(RUNTIME_LLM_CONFIG.get("base_url") or "").netloc.lower()
+    updated = RUNTIME_LLM_CONFIG.copy()
+    old_url = urlparse(updated.get("base_url") or "")
     new_url = base_url.strip() if (base_url is not None and base_url.strip()) else ""
-    new_host = urlparse(new_url).netloc.lower() if new_url else old_host
+    parsed = urlparse(new_url) if new_url else old_url
+    origin_changed = (parsed.scheme.lower(), parsed.netloc.lower()) != (
+        old_url.scheme.lower(), old_url.netloc.lower()
+    )
 
     if clear_key:
-        RUNTIME_LLM_CONFIG["api_key"] = ""
+        updated["api_key"] = ""
     elif api_key is not None and api_key.strip():
-        RUNTIME_LLM_CONFIG["api_key"] = api_key.strip()
-    elif new_url and new_host != old_host:
-        # 切换 Base URL 域名但未重新提供 API Key 时，清空旧密钥防止重定向窃取
-        RUNTIME_LLM_CONFIG["api_key"] = ""
+        updated["api_key"] = api_key.strip()
+    elif origin_changed:
+        updated["api_key"] = ""
 
     if new_url:
-        RUNTIME_LLM_CONFIG["base_url"] = new_url
+        updated["base_url"] = new_url
     if model is not None and model.strip():
-        RUNTIME_LLM_CONFIG["model"] = model.strip()
+        updated["model"] = model.strip()
+    RUNTIME_LLM_CONFIG.update(updated)
     return {
-        "has_api_key": bool(RUNTIME_LLM_CONFIG["api_key"]),
-        "base_url": RUNTIME_LLM_CONFIG["base_url"],
-        "model": RUNTIME_LLM_CONFIG["model"],
+        "has_api_key": bool(updated["api_key"]),
+        "base_url": updated["base_url"],
+        "model": updated["model"],
     }
 
 
 def get_runtime_llm_status() -> dict[str, Any]:
-    api_key = RUNTIME_LLM_CONFIG.get("api_key") or ""
+    settings = RUNTIME_LLM_CONFIG.copy()
+    api_key = settings.get("api_key") or ""
     if config.SA_WORKER_BACKEND == "harness":
-        engine_mode = ("DeepSeek Harness 证据研判" if os.environ.get("DEEPSEEK_API_KEY")
-                       else "规则取证（Harness 待配置模型）")
+        if api_key:
+            engine_mode = "DeepSeek Harness 证据研判（OpenAI 兼容网关）"
+        elif os.environ.get("DEEPSEEK_API_KEY"):
+            engine_mode = "DeepSeek Harness 证据研判（DeepSeek 原生）"
+        else:
+            engine_mode = "规则取证（Harness 待配置模型）"
     else:
         engine_mode = "LLM Function-Calling ReAct" if api_key else "Autonomous Policy ReAct (无Key零幻觉模式)"
     return {
-        "has_api_key": bool(RUNTIME_LLM_CONFIG.get("api_key")),
-        "base_url": RUNTIME_LLM_CONFIG.get("base_url") or config.LLM_BASE_URL,
-        "model": RUNTIME_LLM_CONFIG.get("model") or config.LLM_MODEL,
+        "has_api_key": bool(api_key),
+        "base_url": settings.get("base_url") or config.LLM_BASE_URL,
+        "model": settings.get("model") or config.LLM_MODEL,
         "engine_mode": engine_mode,
     }
 
@@ -288,14 +297,16 @@ class TicketWorker:
     def _review_with_harness(self, ticket_id: str, evidence: str) -> str:
         from dsh_integration.harness_bridge import SocDeepSeekHarnessRunner
 
-        api_key = os.environ.get("DEEPSEEK_API_KEY")
+        settings = RUNTIME_LLM_CONFIG.copy()
+        use_gateway = bool(settings.get("api_key"))
+        api_key = settings["api_key"] if use_gateway else os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
             return ""
         try:
             runner = SocDeepSeekHarnessRunner(
                 api_key=api_key,
-                base_url=os.environ.get("DEEPSEEK_BASE_URL") or "",
-                model=os.environ.get("DSH_MODEL") or "deepseek-v4-flash",
+                base_url=settings["base_url"] if use_gateway else os.environ.get("DEEPSEEK_BASE_URL") or "",
+                model=settings["model"] if use_gateway else os.environ.get("DSH_MODEL") or "deepseek-v4-flash",
             )
             prompt = (
                 "请复核下面由取证工具生成的工单材料。用简短中文列出证据支持的判断和仍待核实之处。"
@@ -303,7 +314,7 @@ class TicketWorker:
                 "直接输出研判文字。\n\n"
                 f"{evidence[:12000]}"
             )
-            return runner.review_evidence(prompt, session_id=ticket_id)
+            return runner.review_evidence(prompt, session_id=ticket_id, openai_compatible=use_gateway)
         except Exception as exc:
             self.store.append_message(
                 ticket_id,

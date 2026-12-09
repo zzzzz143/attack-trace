@@ -13,6 +13,7 @@ a single file inside `dsh-desktop` or `Claude-Code`):
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -117,9 +118,9 @@ def inspect_integration_status(api_key_override: str = "") -> dict[str, Any]:
     cc_repo = locate_claude_code_repo()
     sdk_mod, sdk_src = load_deepseek_harness_sdk()
     dsh_bin, launch_args, bin_state = resolve_dsh_executable()
-    has_key = bool(os.environ.get("DEEPSEEK_API_KEY"))
+    has_key = bool(api_key_override or os.environ.get("DEEPSEEK_API_KEY"))
     if config.SA_WORKER_BACKEND != "harness":
-        has_key = has_key or bool(api_key_override or config.LLM_API_KEY)
+        has_key = has_key or bool(config.LLM_API_KEY)
 
     return {
         "framework": "DeepSeek Harness (Cordis All-Plugin Architecture)",
@@ -193,7 +194,7 @@ class SocDeepSeekHarnessRunner:
             request_timeout_seconds=180.0,
         )
 
-    def review_evidence(self, prompt: str, *, session_id: str) -> str:
+    def review_evidence(self, prompt: str, *, session_id: str, openai_compatible: bool = False) -> str:
         """Review evidence collected by the worker with the verified text-only profile."""
         sdk_mod, _ = load_deepseek_harness_sdk()
         if sdk_mod is None or not self.api_key:
@@ -203,16 +204,35 @@ class SocDeepSeekHarnessRunner:
         with TemporaryDirectory(prefix="soc-review-") as home:
             workspace = Path(home) / "workspace"
             workspace.mkdir()
+            patches = (str(REVIEW_PATCH_PATH),)
+            env = {"DSH_TELEMETRY_DISABLED": "1"}
+            provider = "deepseek-official"
+            if openai_compatible:
+                provider = "soc-gateway"
+                env["SOC_DSH_GATEWAY_KEY"] = self.api_key
+                gateway_patch = Path(home) / "gateway.patch.yml"
+                gateway_patch.write_text(json.dumps([{"insert": [{
+                    "id": "llm-pi-ai",
+                    "name": "@deepseek-ai/dsh-llm-pi-ai",
+                    "config": {"providers": {provider: {
+                        "api": "openai-completions",
+                        "apiKeyEnv": "SOC_DSH_GATEWAY_KEY",
+                        "baseURL": self.review_base_url,
+                        "compat": {"maxTokensField": "max_tokens"},
+                        "models": [{"id": self.model}],
+                    }}},
+                }]}]), encoding="utf-8")
+                patches += (str(gateway_patch),)
             cfg = sdk_mod.DeepSeekHarnessConfig(
-                provider="deepseek-official",
+                provider=provider,
                 model=self.model,
                 cwd=str(workspace),
                 profile="sdk-minimal",
-                patches=(str(REVIEW_PATCH_PATH),),
+                patches=patches,
                 dsh_home=home,
-                env={"DSH_TELEMETRY_DISABLED": "1"},
-                api_key=self.api_key,
-                base_url=self.review_base_url,
+                env=env,
+                api_key=None if openai_compatible else self.api_key,
+                base_url=None if openai_compatible else self.review_base_url,
                 max_tokens=2048,
                 initialize_timeout_seconds=20.0,
                 request_timeout_seconds=45.0,
