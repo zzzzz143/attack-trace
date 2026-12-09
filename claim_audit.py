@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -145,14 +146,34 @@ def audit_claims(
         jobs.append((row, _account_of(path)))
 
     log(f"待核 {len(jobs)} 条（{skipped} 条找不到归属报告，跳过），并发 {workers or WORKERS}")
-    results: list[tuple[dict[str, Any], bool, str, str]] = []
+    # 同一批被认领事件中常见同一 (出口IP, 源端口, 目的IP, 时刻, 账号) 命中多条不同签名或目的端口，
+    # 按五维归因键合并去重后仅向线程池提交唯一归因任务，结合 utils.resolve_identity 批内缓存消除重复重算。
+    unique_keys: dict[tuple[str, int, str, str, str], tuple[dict[str, Any], str]] = {}
+    job_keys: list[tuple[dict[str, Any], tuple[str, int, str, str, str]]] = []
+    for row, account in jobs:
+        uk = (
+            str(row.get("src_ip") or ""),
+            int(row.get("src_port") or 0),
+            str(row.get("dst_ip") or ""),
+            str(row.get("last_seen") or ""),
+            str(account or ""),
+        )
+        unique_keys.setdefault(uk, (row, account))
+        job_keys.append((row, uk))
+
+    dedup_results: dict[tuple[str, int, str, str, str], tuple[bool, str, str]] = {}
     with ThreadPoolExecutor(max_workers=workers or WORKERS) as pool:
-        futures = [(row, pool.submit(_one, row, account)) for row, account in jobs]
-        for done, (row, fut) in enumerate(futures, 1):
-            ok, why, ev = fut.result()
-            results.append((row, ok, why, ev))
+        fut_map = {uk: pool.submit(copy_context().run, _one, sample_row, acct)
+                   for uk, (sample_row, acct) in unique_keys.items()}
+        for done, (uk, fut) in enumerate(fut_map.items(), 1):
+            dedup_results[uk] = fut.result()
             if done % 200 == 0:
-                log(f"  ... {done}/{len(jobs)}")
+                log(f"  ... {done}/{len(fut_map)} (去重唯一键)")
+
+    results: list[tuple[dict[str, Any], bool, str, str]] = []
+    for row, uk in job_keys:
+        ok, why, ev = dedup_results[uk]
+        results.append((row, ok, why, ev))
 
     ok_n = sum(1 for _, ok, _, _ in results if ok)
     bad = [(r, why) for r, ok, why, _ in results if not ok]

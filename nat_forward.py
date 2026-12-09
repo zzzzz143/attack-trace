@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from threading import BoundedSemaphore, Lock
 
 import alert_aggregation as aggregation
 import utils
+from evidence_snapshot import CURRENT as CURRENT_EVIDENCE
 
 
 SLICE_MINUTES = 3
@@ -39,7 +41,10 @@ def matching_identities(account, alerts, start, stop, *, gateway_account=False):
     hi = utils.fmt(stop + timedelta(seconds=5))
     # Query every inner address for these exact external flow tuples, so a
     # competing mapping can veto a match from the candidate account.
-    flow_rows = utils.ch(f"""
+    snapshot = CURRENT_EVIDENCE.get()
+    flow_rows = snapshot.forward("iwan", keys, lo, hi, MAX_FLOW_ROWS + 1) if snapshot else None
+    if flow_rows is None:
+        flow_rows = utils.ch(f"""
         SELECT toString(nat_ip), nat_port, toString(dest_ip), dest_port, protocol,
                toString(src_ip), account, start_time, end_time
         FROM logs_db.iwan_flow
@@ -47,7 +52,9 @@ def matching_identities(account, alerts, start, stop, *, gateway_account=False):
           AND (nat_ip,nat_port,dest_ip,dest_port,protocol) IN ({tuples})
           AND src_ip != nat_ip AND end_time >= start_time
         LIMIT {MAX_FLOW_ROWS + 1} FORMAT TSV""", timeout=15)
-    nat_rows = utils.ch(f"""
+    nat_rows = snapshot.forward("edge", keys, lo, hi, MAX_FLOW_ROWS + 1) if snapshot else None
+    if nat_rows is None:
+        nat_rows = utils.ch(f"""
         SELECT toString(nat_address), nat_port, toString(destination_address), destination_port,
                protocol_number, toString(source_address), '', timestamp, timestamp
         FROM logs_db.nat_logs
@@ -134,7 +141,7 @@ class ForwardNatSearch:
             if scope in self._offered or not self._slots.acquire(blocking=False):
                 return
             self._offered.add(scope)
-            task = self._pool.submit(self._search, account, event["alert_date"], start,
+            task = self._pool.submit(copy_context().run, self._search, account, event["alert_date"], start,
                                      event.get("anchor_alert_key"), gateway_account)
         task.add_done_callback(lambda _: self._slots.release())
 

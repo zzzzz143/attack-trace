@@ -465,9 +465,14 @@ UNTIL_DONE_MAX_MINUTES = _int("UNTIL_DONE_MAX_MINUTES", 240)
 VERIFY_ROUNDS_MAX = _int("VERIFY_ROUNDS_MAX", 3)
 CLAIM_RESET_MAX = _int("CLAIM_RESET_MAX", 3)  # 同一事件认领核对失败的次数上限，超了转人工，不再来回退  # 复核退回后自动重跑的最多轮数，超了转人工  # --until-done 的总时长上限，防止数据源抽风时无限重试
 DB_TIMEOUT = _int("DB_TIMEOUT", 20)
-# 同时在飞的数据库请求上限：报告内部会并发取证据，worker 再一乘就几十路，
-# 数据库侧会互相拖慢。设一道闸，内部并发只用来填满这条管道。
-DB_PARALLEL_MAX = _int("DB_PARALLEL_MAX", 12)          # 每个进程共享的并发数据库请求上限
+# 同时在飞的数据库请求上限：按三台独立后端服务器拆分独立限流闸门，防止日志库百亿流表慢查询阻塞毫秒级认证库与设备库查询。
+DB_PARALLEL_MAX = _int("DB_PARALLEL_MAX", 12)          # 兼容旧配置总默认值
+CH1_PARALLEL_MAX = _int("CH1_PARALLEL_MAX", 8)         # 日志库 ClickHouse (5分片分布式大表)
+CH2_PARALLEL_MAX = _int("CH2_PARALLEL_MAX", 12)        # 设备库 ClickHouse (netdev)
+MARIA_PARALLEL_MAX = _int("MARIA_PARALLEL_MAX", 16)    # 认证库 MariaDB (radiusview)
+MARIA_POOL_MAX = _int("MARIA_POOL_MAX", 16)            # MariaDB 长连接池最大空闲连接数
+CH_HTTP_COMPRESSION = _bool("CH_HTTP_COMPRESSION", True)  # ClickHouse HTTP 响应 gzip 压缩
+BATCH_MEMO_TTL = _float("BATCH_MEMO_TTL", 3600.0)      # 批处理内历史不可变窗口缓存有效期（秒）
 REPORT_DIR = _str("REPORT_DIR", str(BASE_DIR / "behavior_report"))
 TRACE_REPORT_DIR = _str("TRACE_REPORT_DIR", str(BASE_DIR / "trace_report"))
 REPORT_PARTITION_BY_DATE = _bool("REPORT_PARTITION_BY_DATE", True)

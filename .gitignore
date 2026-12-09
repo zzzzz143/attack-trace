@@ -36,6 +36,8 @@ venv/
 *.sqlite-*
 *.sqlite3
 *.sqlite3-*
+*.duckdb
+*.duckdb.wal
 
 # OS metadata
 .DS_Store

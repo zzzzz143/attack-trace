@@ -10,23 +10,30 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+from contextvars import copy_context
+import copy
 import csv
 import functools
 import ipaddress
 import json
 import os
+import queue
 import re
 import threading
 import time
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import pymysql
 import requests
+from requests.adapters import HTTPAdapter
 
 import config
+from evidence_snapshot import CURRENT as CURRENT_EVIDENCE
 
 # --------------------------------------------------------------------------
 # 错误与日志
@@ -131,14 +138,60 @@ def _unescape(cell: str) -> str:
     return re.sub(r"\\[tnr0\\]", lambda m: _TSV_ESCAPES.get(m.group(0), m.group(0)), cell)
 
 
-# 同时在飞的数据库请求上限。
-#
-# 报告内部做了并发取证据（认证库三路并发、NAT 候选并发核对），加上 6~12 个
-# worker，同一时刻可能有几十个请求打向同一台 ClickHouse / 同一条 SSH 隧道。
-# 实测：单份报告从 12 秒降到 3.4 秒，但整批吞吐反而更差——并发放太大，
-# 数据库侧互相拖慢，每个请求的延迟整体上去了。
-# 所以在"发请求"这一层设一道闸：内部并发只用来填满这条管道，不允许无限放大。
-_DB_GATE = threading.Semaphore(max(1, int(getattr(config, "DB_PARALLEL_MAX", 12))))
+# 同时在飞的数据库请求上限（按三台独立物理/隧道后端分别设闸，彻底消除百亿流表慢查询对毫秒级认证库/设备库查询的跨库阻塞）。
+_CH1_GATE = threading.Semaphore(max(1, int(getattr(config, "CH1_PARALLEL_MAX", getattr(config, "DB_PARALLEL_MAX", 8)))))
+_CH2_GATE = threading.Semaphore(max(1, int(getattr(config, "CH2_PARALLEL_MAX", getattr(config, "DB_PARALLEL_MAX", 12)))))
+_MARIA_GATE = threading.Semaphore(max(1, int(getattr(config, "MARIA_PARALLEL_MAX", 16))))
+_DB_GATE = _CH1_GATE  # 兼容旧引用别名
+
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION: requests.Session | None = None
+_UNIX_SESSIONS: dict[str, Any] = {}
+
+
+def _build_pooled_http_session() -> requests.Session:
+    sess = requests.Session()
+    sess.trust_env = False  # 禁用每请求读取系统代理注册表/环境变量，消除 Windows 下隐性延迟
+    pool_sz = max(32, int(getattr(config, "CH1_PARALLEL_MAX", 8)) + int(getattr(config, "CH2_PARALLEL_MAX", 12)) + 8)
+    adapter = HTTPAdapter(pool_connections=8, pool_maxsize=pool_sz, max_retries=0)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    sess.headers.update({
+        "Connection": "keep-alive",
+        "Accept-Encoding": "gzip, deflate",
+    })
+    return sess
+
+
+def _get_http_session(reset: bool = False) -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is not None and not reset:
+        return _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if reset and _HTTP_SESSION is not None:
+            with contextlib.suppress(Exception):
+                _HTTP_SESSION.close()
+            _HTTP_SESSION = None
+        if _HTTP_SESSION is None:
+            _HTTP_SESSION = _build_pooled_http_session()
+        return _HTTP_SESSION
+
+
+def _get_unix_session(unix_socket: str, reset: bool = False) -> Any:
+    with _HTTP_SESSION_LOCK:
+        if reset and unix_socket in _UNIX_SESSIONS:
+            old = _UNIX_SESSIONS.pop(unix_socket, None)
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    old.close()
+        sess = _UNIX_SESSIONS.get(unix_socket)
+        if sess is None:
+            import requests_unixsocket
+            sess = requests_unixsocket.Session()
+            sess.trust_env = False
+            sess.headers.update({"Connection": "keep-alive", "Accept-Encoding": "gzip, deflate"})
+            _UNIX_SESSIONS[unix_socket] = sess
+        return sess
 
 
 def ch(sql: str, timeout: float | None = None) -> list[list[str]]:
@@ -147,25 +200,36 @@ def ch(sql: str, timeout: float | None = None) -> list[list[str]]:
     Raises:
         CHError: 网络异常、HTTP 非 200、或触发护栏。
     """
-    with _DB_GATE:
+    with _CH1_GATE:
         return _ch_ungated(sql, timeout=timeout)
 
 
 def clickhouse_post(url: str, unix_socket: str = "", **kwargs: Any) -> requests.Response:
+    call_kw = dict(kwargs)
+    if getattr(config, "CH_HTTP_COMPRESSION", True):
+        params = dict(call_kw.get("params") or {})
+        params.setdefault("enable_http_compression", "1")
+        call_kw["params"] = params
+
     if not unix_socket:
-        return requests.post(url, **kwargs)
+        sess = _get_http_session()
+        try:
+            return sess.post(url, **call_kw)
+        except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError):
+            # SSH 隧道空闲后旧 Keep-Alive 连接可能被对端静默关闭，重建连接池透明重试一次
+            return _get_http_session(reset=True).post(url, **call_kw)
 
     from urllib.parse import quote, urlsplit
-
-    import requests_unixsocket
 
     endpoint = urlsplit(url)
     address = f"http+unix://{quote(unix_socket, safe='')}{endpoint.path or '/'}"
     if endpoint.query:
         address += f"?{endpoint.query}"
-    with requests_unixsocket.Session() as session:
-        session.trust_env = False
-        return session.post(address, **kwargs)
+    u_sess = _get_unix_session(unix_socket)
+    try:
+        return u_sess.post(address, **call_kw)
+    except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError):
+        return _get_unix_session(unix_socket, reset=True).post(address, **call_kw)
 
 
 def _ch_ungated(sql: str, timeout: float | None = None) -> list[list[str]]:
@@ -217,8 +281,8 @@ def ch_scalar(sql: str, default: str = "") -> str:
 # 设备库（另一台 ClickHouse：交换机侧的 ARP / MAC / 拓扑）
 # --------------------------------------------------------------------------
 def ch2(sql: str, timeout: float | None = None) -> list[list[str]]:
-    """查询设备库（netdev）。与日志库是两套服务，靠 SSH 隧道暴露到本地端口。"""
-    with _DB_GATE:
+    """查询设备库（netdev）。与日志库是两套服务，使用独立并发闸门 `_CH2_GATE`。"""
+    with _CH2_GATE:
         return _ch2_ungated(sql, timeout=timeout)
 
 
@@ -403,11 +467,13 @@ def vlan_label(device: str, vlan: Any, at: Any = None) -> str:
         ref = parse_ts(at) if at else datetime.now()
     except Exception:
         ref = datetime.now()
-    mkey = ("vlan_lbl", device or "*", v, ref.strftime("%Y-%m-%d %H"))
-    cached = _MEMO.get(mkey)
-    if cached is not None and (time.time() - cached[0]) < _MEMO_TTL:
-        return str(cached[1])
+    return memo(
+        ("vlan_lbl", device or "*", v, _ts_bucket(ref, 1800)),
+        lambda: _vlan_label_uncached(device, v, ref),
+    )
 
+
+def _vlan_label_uncached(device: str, v: str, ref: datetime) -> str:
     lo, hi = fmt(ref - timedelta(hours=3)), fmt(ref + timedelta(hours=3))
     dev_cond = f"device_name = '{_esc(device)}'{_dev_ip_cond(device, ref)}" if device else "device_layer = 1"
     rows = ch2_soft(
@@ -454,7 +520,6 @@ def vlan_label(device: str, vlan: Any, at: Any = None) -> str:
                 LIMIT 25 FORMAT TSV"""
         )
         chosen = _pick(core_rows)
-    _MEMO[mkey] = (time.time(), chosen)
     return chosen
 
 
@@ -470,11 +535,10 @@ def ap_ledger_info(ap_hint: Any) -> dict[str, str] | None:
     raw = str(ap_hint or "").strip()
     if not raw:
         return None
-    mkey = ("ap_ledger", raw)
-    cached = _MEMO.get(mkey)
-    if cached is not None and (time.time() - cached[0]) < _MEMO_TTL:
-        return dict(cached[1]) if cached[1] else None
+    return memo(("ap_ledger", raw), lambda: _ap_ledger_info_uncached(raw), copy_result=True)
 
+
+def _ap_ledger_info_uncached(raw: str) -> dict[str, str] | None:
     ssid = ""
     token = raw
     if ":" in raw and not raw.count(":") >= 5:
@@ -532,8 +596,7 @@ def ap_ledger_info(ap_hint: Any) -> dict[str, str] | None:
                 "ap_mac": "",
                 "ssid": ssid,
             }
-    _MEMO[mkey] = (time.time(), out)
-    return dict(out) if out else None
+    return out
 
 
 def enrich_ap_display(ap_raw: Any) -> str:
@@ -829,26 +892,41 @@ def _port_role(device: str, port: str) -> str:
 
 
 def device_trace(ip: str, t0: Any, t1: Any) -> dict[str, Any]:
-    """把 IP 追到交换机端口：ARP 表拿 MAC，MAC 表拿端口和 VLAN。
+    """把 IP 追到交换机端口：ARP 表拿 MAC，MAC 表拿端口和 VLAN（按 10 分钟时间桶做批内缓存与并发合并）。"""
+    if not config.DEVICE_DB:
+        return {
+            "ip": ip, "mac": "", "arp_on": "", "candidates": [],
+            "access": None, "vlan": "", "vlan_name": "", "error": "设备库未启用",
+            "arp_window": "", "location": "", "confidence": "",
+            "verdict": "unknown", "port_kind": "", "vm_vendor": "",
+            "wireless": None, "poe": None, "route": None, "ipv6": [], "note": "",
+        }
+    try:
+        safe_ip = check_ip(ip)
+    except ValueError as exc:
+        return {
+            "ip": ip, "mac": "", "arp_on": "", "candidates": [],
+            "access": None, "vlan": "", "vlan_name": "", "error": str(exc),
+            "arp_window": "", "location": "", "confidence": "",
+            "verdict": "unknown", "port_kind": "", "vm_vendor": "",
+            "wireless": None, "poe": None, "route": None, "ipv6": [], "note": "",
+        }
+    b0, b1 = _ts_bucket(t0, 600), _ts_bucket(t1, 600)
+    return memo(
+        ("device_trace", safe_ip, b0, b1),
+        lambda: _device_trace_uncached(ip, safe_ip, t0, t1),
+        cache_predicate=lambda r: isinstance(r, dict) and not r.get("query_failed"),
+        copy_result=True,
+    )
 
-    这条链专门用来查**服务器**——服务器没有登录账号，认证库里查不到人，
-    但它一定会在交换机的 ARP 表和 MAC 表里留下痕迹。
-    返回的 candidates 按「接入 > 上联 > 聚合」排序，第一个就是从物理位置上最可信的。
-    """
+
+def _device_trace_uncached(ip: str, safe_ip: str, t0: Any, t1: Any) -> dict[str, Any]:
     result: dict[str, Any] = {"ip": ip, "mac": "", "arp_on": "", "candidates": [],
                               "access": None, "vlan": "", "vlan_name": "", "error": "",
                               "arp_window": "", "location": "", "confidence": "",
                               "verdict": "unknown", "port_kind": "", "vm_vendor": "",
                               "wireless": None, "poe": None, "route": None, "ipv6": [],
                               "note": ""}
-    if not config.DEVICE_DB:
-        result["error"] = "设备库未启用"
-        return result
-    try:
-        safe_ip = check_ip(ip)
-    except ValueError as exc:
-        result["error"] = str(exc)
-        return result
 
     a, b = fmt(parse_ts(t0)), fmt(parse_ts(t1))
     # 服务器不一定在告警那 12 小时里冒过 ARP（很多机器只在被访问时才更新）。
@@ -1171,88 +1249,104 @@ def _bagg_members(device: str, port: str, wa: str, wb: str) -> list[str]:
     """从 `netdev.l1_bagg` 取出逻辑聚合口（BAGG / Eth-Trunk）绑定的物理成员口列表。"""
     if not _is_aggregate_port(port):
         return []
-    ip_cond = _dev_ip_cond(device, wa, include_layer=False)
-    rows, err = ch2_probe(
-        f"""SELECT DISTINCT value FROM netdev.l1_bagg
-            WHERE device_name = '{_esc(device)}'{ip_cond}
-              AND key = '{_esc(port)}' AND path = 'member'
-              AND collection_time BETWEEN '{wa}' AND '{wb}'
-            LIMIT 16 FORMAT TSV"""
-    )
-    if err or not rows:
-        return []
-    out: list[str] = []
-    for r in rows:
-        if r and r[0]:
-            mp = _clean_member_port(r[0])
-            if mp and mp not in out:
-                out.append(mp)
-    return out
+
+    def _load() -> list[str] | None:
+        ip_cond = _dev_ip_cond(device, wa, include_layer=False)
+        rows, err = ch2_probe(
+            f"""SELECT DISTINCT value FROM netdev.l1_bagg
+                WHERE device_name = '{_esc(device)}'{ip_cond}
+                  AND key = '{_esc(port)}' AND path = 'member'
+                  AND collection_time BETWEEN '{wa}' AND '{wb}'
+                LIMIT 16 FORMAT TSV"""
+        )
+        if err:
+            return None
+        if not rows:
+            return []
+        out: list[str] = []
+        for r in rows:
+            if r and r[0]:
+                mp = _clean_member_port(r[0])
+                if mp and mp not in out:
+                    out.append(mp)
+        return out
+
+    got = memo(("bagg", device, port, _ts_bucket(wa, 900), _ts_bucket(wb, 900)), _load, cache_none=False, copy_result=True)
+    return got or []
 
 
 def poe_port_info(device: str, port: str, wa: str, wb: str) -> str:
     """检查该物理端口是否正在通过 PoE 对外供电（如挂载无线 AP / 安防摄像头）。"""
     if not device or not port or _is_aggregate_port(port) or ch2_probe is not _ORIG_CH2_PROBE:
         return ""
-    ip_cond = _dev_ip_cond(device, wa)
-    rows = ch2_soft(
-        f"""SELECT path, anyLast(value) FROM netdev.poe_status
-            WHERE collection_time BETWEEN '{wa}' AND '{wb}'
-              AND device_name = '{_esc(device)}'{ip_cond}
-              AND key = '{_esc(port)}'
-            GROUP BY path LIMIT 10 FORMAT TSV"""
-    )
-    if not rows:
+
+    def _load() -> str:
+        ip_cond = _dev_ip_cond(device, wa)
+        rows = ch2_soft(
+            f"""SELECT path, anyLast(value) FROM netdev.poe_status
+                WHERE collection_time BETWEEN '{wa}' AND '{wb}'
+                  AND device_name = '{_esc(device)}'{ip_cond}
+                  AND key = '{_esc(port)}'
+                GROUP BY path LIMIT 10 FORMAT TSV"""
+        )
+        if not rows:
+            return ""
+        kv = {r[0].strip().lower(): r[1].strip() for r in rows if len(r) >= 2}
+        power = kv.get("power") or kv.get("current_power") or kv.get("poe_power") or ""
+        state = (kv.get("poe_status") or kv.get("status") or kv.get("poe_enabled") or "").lower()
+        try:
+            if power and float(power) > 0:
+                return f"功率 {power}"
+        except ValueError:
+            pass
+        if state in ("delivering", "power-on", "supplying", "feeding"):
+            return f"供电中({state})"
         return ""
-    kv = {r[0].strip().lower(): r[1].strip() for r in rows if len(r) >= 2}
-    power = kv.get("power") or kv.get("current_power") or kv.get("poe_power") or ""
-    state = (kv.get("poe_status") or kv.get("status") or kv.get("poe_enabled") or "").lower()
-    try:
-        if power and float(power) > 0:
-            return f"功率 {power}"
-    except ValueError:
-        pass
-    if state in ("delivering", "power-on", "supplying", "feeding"):
-        return f"供电中({state})"
-    return ""
+
+    return memo(("poe", device, port, _ts_bucket(wa, 900), _ts_bucket(wb, 900)), _load)
 
 
 def _stp_blocking_ports(device: str, ports: list[str], wa: str, wb: str) -> set[str]:
     """查询指定端口列表中处于 STP 阻塞（DISCARDING / BLOCKING / ALTERNATE）的端口，防止往冗余阻塞链路误跳。"""
     if len(ports) <= 1:
         return set()
-    ip_cond = _dev_ip_cond(device, wa)
-    plist = ",".join(f"'{_esc(p)}'" for p in ports[:12])
-    rows, err = ch2_probe(
-        f"""SELECT key, path, value FROM netdev.stp_status
-            WHERE collection_time BETWEEN '{wa}' AND '{wb}'
-              AND device_name = '{_esc(device)}'{ip_cond}
-              AND key IN ({plist}) AND path IN ('stp_state', 'role')
-            LIMIT 40 FORMAT TSV"""
-    )
-    if err or not rows:
-        return set()
-    blocked: set[str] = set()
-    for r in rows:
-        if len(r) >= 3:
-            val = r[2].strip().upper()
-            if val in ("DISCARDING", "BLOCKING", "ALTERNATE", "BACKUP"):
-                blocked.add(r[0].strip())
-    return blocked
+    norm_p = tuple(sorted(ports[:12]))
+
+    def _load() -> set[str] | None:
+        ip_cond = _dev_ip_cond(device, wa)
+        plist = ",".join(f"'{_esc(p)}'" for p in norm_p)
+        rows, err = ch2_probe(
+            f"""SELECT key, path, value FROM netdev.stp_status
+                WHERE collection_time BETWEEN '{wa}' AND '{wb}'
+                  AND device_name = '{_esc(device)}'{ip_cond}
+                  AND key IN ({plist}) AND path IN ('stp_state', 'role')
+                LIMIT 40 FORMAT TSV"""
+        )
+        if err:
+            return None
+        if not rows:
+            return set()
+        blocked: set[str] = set()
+        for r in rows:
+            if len(r) >= 3:
+                val = r[2].strip().upper()
+                if val in ("DISCARDING", "BLOCKING", "ALTERNATE", "BACKUP"):
+                    blocked.add(r[0].strip())
+        return blocked
+
+    got = memo(("stp_blk", device, norm_p, _ts_bucket(wa, 900), _ts_bucket(wb, 900)), _load, cache_none=False, copy_result=True)
+    return got or set()
 
 
 def _desc_peer(device: str, port: str, wa: str, wb: str) -> tuple[str, str]:
-    """端口描述里写的对端：返回 (对端设备名, 原始描述)。
+    """端口描述里写的对端：返回 (对端设备名, 原始描述)，按 15 分钟拓扑桶缓存。"""
+    return memo(
+        ("desc_peer", device, port, _ts_bucket(wa, 900), _ts_bucket(wb, 900)),
+        lambda: _desc_peer_uncached(device, port, wa, wb),
+    )
 
-    网络管理员给每根线写的备注（如 `Dian3Lou-10.38.75.1`、`ODF2-5A-1/2-TuShuGuan-10.74.74.108-XG2/1/0/24`）
-    比 LLDP 稳：LLDP 会留过期邻居，描述是人手工维护的，且直接写了对端设备/IP。
 
-    描述有三种常见写法，按可信度依次尝试：
-      1. 带完整 IPv4（可在中间或结尾）——用 IP 反查设备库，查不到返回 `IP:x.x.x.x`；
-      2. 整串就是设备名；
-      3. 名字带两段式 IP 尾缀（如 `S12504-96.158`、`ODF1-1B-9/10-XQ-96.171`）——依次做设备名后缀、
-         连字符后缀（`96-171`）及管理段 `202.38.x.y` 唯一命中校验（多候选一律放弃，宁缺毋滥）。
-    """
+def _desc_peer_uncached(device: str, port: str, wa: str, wb: str) -> tuple[str, str]:
     ip_cond = _dev_ip_cond(device, wa)
     rows, _ = ch2_probe(
         f"""SELECT value FROM netdev.device_interfaces
@@ -1337,7 +1431,14 @@ def _is_aggregate_port(port: str) -> bool:
 
 
 def _lldp_peer_detail(device: str, port: str, wa: str, wb: str) -> tuple[str, str]:
-    """返回 (LLDP 对端设备名, 对端互联端口名 neighbor_interface)。"""
+    """返回 (LLDP 对端设备名, 对端互联端口名 neighbor_interface)，按 15 分钟拓扑桶缓存。"""
+    return memo(
+        ("lldp_peer", device, port, _ts_bucket(wa, 900), _ts_bucket(wb, 900)),
+        lambda: _lldp_peer_detail_uncached(device, port, wa, wb),
+    )
+
+
+def _lldp_peer_detail_uncached(device: str, port: str, wa: str, wb: str) -> tuple[str, str]:
     ip_cond = _dev_ip_cond(device, wa)
     rows, _ = ch2_probe(
         f"""SELECT key FROM netdev.lldp_neighbors
@@ -1451,9 +1552,17 @@ def _resolve_port_peers(device: str, port: str, swa: str, swb: str) -> dict[str,
 
 
 def device_has_vlan(device: str, vlan: str, wa: str, wb: str) -> bool | None:
-    """这台设备上有没有这个 VLAN。None = 判断不了（设备不认识或窗口内无采集快照）。"""
+    """这台设备上有没有这个 VLAN。None = 判断不了（设备不认识或窗口内无采集快照，绝不缓存故障态）。"""
     if not vlan or not device or device.startswith("IP:"):
         return None
+    return memo(
+        ("has_vlan", device, str(vlan), _ts_bucket(wa, 900), _ts_bucket(wb, 900)),
+        lambda: _device_has_vlan_uncached(device, vlan, wa, wb),
+        cache_none=False,
+    )
+
+
+def _device_has_vlan_uncached(device: str, vlan: str, wa: str, wb: str) -> bool | None:
     by_name, _ = _netdev_directory(wa)
     if by_name:
         if device not in by_name:
@@ -1497,7 +1606,15 @@ def device_has_vlan(device: str, vlan: str, wa: str, wb: str) -> bool | None:
 
 
 def _port_mac_count(device: str, port: str, wa: str, wb: str) -> int | None:
-    """该端口上挂了几个不同 MAC。None = 查询失败，不能当成「没有」。"""
+    """该端口上挂了几个不同 MAC。None = 查询失败，不写入缓存。"""
+    return memo(
+        ("port_macs", device, port, _ts_bucket(wa, 300), _ts_bucket(wb, 300)),
+        lambda: _port_mac_count_uncached(device, port, wa, wb),
+        cache_none=False,
+    )
+
+
+def _port_mac_count_uncached(device: str, port: str, wa: str, wb: str) -> int | None:
     ip_cond = _dev_ip_cond(device, wa)
     rows, err = ch2_probe(
         f"""SELECT uniqExact(key) FROM netdev.mac_table
@@ -1804,12 +1921,34 @@ def l2_descend(device: str, port: str, mac_dash: str, wa: str, wb: str,
 
 
 def _port_fanout_at(cands: list[dict[str, Any]], wa: str, wb: str) -> dict[tuple[str, str], int]:
-    """每个 (交换机, 端口) 在**指定时间窗内**挂了几个 MAC。"""
+    """每个 (交换机, 端口) 在**指定时间窗内**挂了几个 MAC（先滤出已缓存的公共上联口，只对未命中口做单次批量查询并回填缓存）。"""
     if not cands:
         return {}
+    b_wa, b_wb = _ts_bucket(wa, 300), _ts_bucket(wb, 300)
     if ch2_probe is _ORIG_CH2_PROBE and len(cands) > 2:
+        out_batch: dict[tuple[str, str], int] = {}
+        missing: list[dict[str, Any]] = []
+        sig = _mock_signature()
+        now_ts = time.time()
+        with _MEMO_LOCK:
+            for c in cands:
+                ck = (sig, ("port_macs", c["device"], c["port"], b_wa, b_wb))
+                hit = _MEMO.get(ck)
+                if hit is not None and now_ts < hit[0]:
+                    _MEMO_STATS["hits"] += 1
+                    out_batch[(c["device"], c["port"])] = int(hit[1])
+                else:
+                    missing.append(c)
+        if not missing:
+            return out_batch
+        if len(missing) <= 2:
+            for cand in missing:
+                n = _port_mac_count(cand["device"], cand["port"], wa, wb)
+                if n is not None:
+                    out_batch[(cand["device"], cand["port"])] = n
+            return out_batch
         clauses: list[str] = []
-        for c in cands:
+        for c in missing:
             dev_e = _esc(c["device"])
             port_e = _esc(c["port"])
             ip_c = _dev_ip_cond(c["device"], wa)
@@ -1824,11 +1963,18 @@ def _port_fanout_at(cands: list[dict[str, Any]], wa: str, wb: str) -> dict[tuple
                 GROUP BY device_name, p FORMAT TSV"""
         )
         if not err and rows is not None:
-            out_batch: dict[tuple[str, str], int] = {(c["device"], c["port"]): 0 for c in cands}
+            fresh_map: dict[tuple[str, str], int] = {(c["device"], c["port"]): 0 for c in missing}
             for r in rows:
                 if len(r) >= 3:
                     with contextlib.suppress(TypeError, ValueError):
-                        out_batch[(r[0], r[1].strip())] = int(float(r[2]))
+                        fresh_map[(r[0], r[1].strip())] = int(float(r[2]))
+            exp_ts = time.time() + float(getattr(config, "BATCH_MEMO_TTL", 3600.0))
+            with _MEMO_LOCK:
+                if len(_MEMO) >= _MEMO_MAX:
+                    _MEMO.clear()
+                for (d_k, p_k), cnt_v in fresh_map.items():
+                    _MEMO[(sig, ("port_macs", d_k, p_k, b_wa, b_wb))] = (exp_ts, cnt_v)
+            out_batch.update(fresh_map)
             return out_batch
     out: dict[tuple[str, str], int] = {}
     for cand in cands:
@@ -1925,32 +2071,196 @@ def mac_location_trace(mac: Any, at: Any) -> dict[str, Any] | None:
 
 
 # --------------------------------------------------------------------------
-# MariaDB
+# MariaDB（线程安全 LIFO 长连接池 + 断线透明重连 + 常驻超时守护线程池）
 # --------------------------------------------------------------------------
+_MARIA_POOL_LOCK = threading.Lock()
+_MARIA_POOL_DSN: tuple[Any, ...] | None = None
+_MARIA_IDLE_POOL: queue.LifoQueue[tuple[float, pymysql.connections.Connection]] = queue.LifoQueue(
+    maxsize=max(8, int(getattr(config, "MARIA_POOL_MAX", 16)))
+)
+class _DaemonCallPool:
+    """纯 daemon 守护工作线程池：既消除每次查询新建 OS 线程的开销，又避免 ThreadPoolExecutor 的 atexit 阻塞进程退出。"""
+
+    def __init__(self, max_workers: int):
+        self._max = max(4, int(max_workers))
+        self._q: queue.Queue[tuple[Any, dict[str, Any], threading.Event]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._workers = 0
+        self._idle = 0
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._lock:
+                self._idle += 1
+            fn, box, evt = self._q.get()
+            with self._lock:
+                self._idle -= 1
+            try:
+                box["val"] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                box["err"] = exc
+            finally:
+                evt.set()
+
+    def run_with_timeout(self, fn: Any, timeout: float) -> tuple[bool, Any, BaseException | None]:
+        box: dict[str, Any] = {}
+        evt = threading.Event()
+        with self._lock:
+            if self._idle == 0 and self._workers < self._max:
+                self._workers += 1
+                th = threading.Thread(target=self._worker_loop, name=f"maria-daemon-{self._workers}", daemon=True)
+                th.start()
+        self._q.put((fn, box, evt))
+        if not evt.wait(timeout):
+            # 若已有全量线程均挂死在半死隧道 socket 上，允许临时补建一个一次性 daemon 线程兜底
+            with self._lock:
+                if self._workers >= self._max and self._idle == 0:
+                    self._max += 1
+            return False, None, None
+        return True, box.get("val"), box.get("err")
+
+
+_MARIA_IDLE_TTL = 180.0
+_MARIA_PING_INTERVAL = 15.0
+_MARIA_DAEMON_POOL = _DaemonCallPool(max(24, int(getattr(config, "MARIA_PARALLEL_MAX", 16)) * 2))
+
+
+def _current_maria_dsn() -> tuple[Any, ...]:
+    return (
+        config.DB_HOST,
+        int(config.DB_PORT),
+        getattr(config, "DB_SOCKET", ""),
+        config.DB_USER,
+        config.DB_PASS,
+        config.DB_NAME,
+    )
+
+
+def _new_maria_conn() -> pymysql.connections.Connection:
+    sock = getattr(config, "DB_SOCKET", "")
+    return pymysql.connect(
+        host=config.DB_HOST,
+        port=config.DB_PORT,
+        user=config.DB_USER,
+        password=config.DB_PASS,
+        database=config.DB_NAME,
+        charset="utf8mb4",
+        autocommit=True,  # 只读查询开启 autocommit，保证连接复用时每次 SELECT 读取最新 MVCC 快照且不积压 Undo
+        connect_timeout=8,
+        read_timeout=60,
+        **({"unix_socket": sock} if sock else {}),
+    )
+
+
+def _drain_maria_pool() -> None:
+    while True:
+        try:
+            _ts, old_conn = _MARIA_IDLE_POOL.get_nowait()
+        except queue.Empty:
+            break
+        with contextlib.suppress(Exception):
+            old_conn.close()
+
+
+def _acquire_maria_conn() -> tuple[pymysql.connections.Connection, bool]:
+    """返回 (连接对象, 是否来自空闲池复用)。"""
+    global _MARIA_POOL_DSN
+    dsn = _current_maria_dsn()
+    with _MARIA_POOL_LOCK:
+        if _MARIA_POOL_DSN != dsn:
+            _drain_maria_pool()
+            _MARIA_POOL_DSN = dsn
+
+    now_ts = time.time()
+    while True:
+        try:
+            last_used, cand = _MARIA_IDLE_POOL.get_nowait()
+        except queue.Empty:
+            break
+        idle_sec = now_ts - last_used
+        if not getattr(cand, "open", False) or idle_sec > _MARIA_IDLE_TTL:
+            with contextlib.suppress(Exception):
+                cand.close()
+            continue
+        if idle_sec > _MARIA_PING_INTERVAL:
+            try:
+                cand.ping(reconnect=True)
+            except Exception:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    cand.close()
+                continue
+        return cand, True
+
+    return _new_maria_conn(), False
+
+
+def _release_maria_conn(conn: pymysql.connections.Connection | None, broken: bool = False) -> None:
+    if conn is None:
+        return
+    if broken or not getattr(conn, "open", False):
+        with contextlib.suppress(Exception):
+            conn.close()
+        return
+    try:
+        _MARIA_IDLE_POOL.put_nowait((time.time(), conn))
+    except queue.Full:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
+class _PooledCursorProxy:
+    """对连接池复用的游标做首条语句断线透明重连（解决 SSH 隧道静默断流导致的 2006/2013 假报错）。"""
+
+    def __init__(self, conn: pymysql.connections.Connection, reused: bool):
+        self.conn = conn
+        self._cur = conn.cursor()
+        self._can_retry_first = reused
+
+    def execute(self, query: str, args: Any = None) -> int:
+        first = self._can_retry_first
+        self._can_retry_first = False
+        try:
+            return self._cur.execute(query, args)
+        except (pymysql.err.OperationalError, pymysql.err.InterfaceError):
+            if not first:
+                raise
+            with contextlib.suppress(Exception):
+                self._cur.close()
+            with contextlib.suppress(Exception):
+                self.conn.close()
+            self.conn = _new_maria_conn()
+            self._cur = self.conn.cursor()
+            return self._cur.execute(query, args)
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._cur.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cur, name)
+
+
 @contextlib.contextmanager
 def maria():
-    """认证库连接上下文，保证异常路径下也会关闭。"""
-    conn = None
+    """认证库长连接池上下文：正常退出归还连接池，任何异常或超时均主动销毁该连接防协议串包。"""
+    proxy: _PooledCursorProxy | None = None
+    broken = False
     try:
-        conn = pymysql.connect(
-            host=config.DB_HOST,
-            port=config.DB_PORT,
-            user=config.DB_USER,
-            password=config.DB_PASS,
-            database=config.DB_NAME,
-            charset="utf8mb4",
-            connect_timeout=8,
-            read_timeout=60,
-            **({"unix_socket": config.DB_SOCKET} if config.DB_SOCKET else {}),
-        )
-        yield conn.cursor()
+        conn, reused = _acquire_maria_conn()
+        proxy = _PooledCursorProxy(conn, reused)
+        yield proxy
     except pymysql.MySQLError as exc:
+        broken = True
         record_error("maria", "connect", f"{type(exc).__name__}: {exc}")
         raise DBError(f"MariaDB 查询失败: {exc}") from exc
+    except BaseException:
+        broken = True
+        raise
     finally:
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
+        if proxy is not None:
+            cur_conn = proxy.conn
+            proxy.close()
+            _release_maria_conn(cur_conn, broken=broken)
 
 
 _MARIA_FAILS = 0
@@ -1958,30 +2268,19 @@ _MARIA_FAIL_UNTIL = 0.0
 
 
 def maria_soft(fn, default=None, timeout: float | None = None):
-    """以静默方式执行 MariaDB 操作，失败返回 default。
-
-    额外套一层墙钟超时：隧道抖一下的时候 pymysql 会卡在 ssl.read 里不出来
-    （read_timeout 管不住建连握手和半死连接），整个编排进程跟着挂住。
-    宁可这条查询算失败、按"查不到"处理，也不能让整轮跑不动。
-    """
+    """以静默方式执行 MariaDB 操作，失败返回 default（使用独立 `_MARIA_GATE` 与常驻守护线程池）。"""
     global _MARIA_FAIL_UNTIL, _MARIA_FAILS
     if time.time() < _MARIA_FAIL_UNTIL:
         return default  # 刚连着超时过，先快速跳过，别每个查询都再等一轮
     limit = float(timeout or getattr(config, "DB_TIMEOUT", 20))
-    box: dict[str, Any] = {}
 
-    def _run() -> None:
-        try:
-            with _DB_GATE:
-                with maria() as cur:
-                    box["value"] = fn(cur)
-        except BaseException as exc:  # noqa: BLE001 - 线程里的异常要带回主线程
-            box["error"] = exc
+    def _run() -> Any:
+        with _MARIA_GATE:
+            with maria() as cur:
+                return fn(cur)
 
-    th = threading.Thread(target=_run, name="maria-soft", daemon=True)
-    th.start()
-    th.join(limit)
-    if th.is_alive():
+    ok_done, val, err = _MARIA_DAEMON_POOL.run_with_timeout(_run, limit)
+    if not ok_done:
         record_error("maria", "timeout", f"超过 {limit:.0f}s 未返回，按查不到处理")
         _MARIA_FAILS += 1
         if _MARIA_FAILS >= 3:
@@ -1989,15 +2288,16 @@ def maria_soft(fn, default=None, timeout: float | None = None):
             _MARIA_FAILS = 0
             record_error("maria", "breaker", "连续超时，暂停 120 秒再试")
         return default
+    if err is not None:
+        _MARIA_FAILS = 0
+        if isinstance(err, DBError):
+            return default
+        if isinstance(err, pymysql.MySQLError):
+            record_error("maria", "query", f"{type(err).__name__}: {err}")
+            return default
+        raise err
     _MARIA_FAILS = 0
-    if "error" in box:
-        exc = box["error"]
-        if isinstance(exc, DBError):
-            return default
-        if isinstance(exc, pymysql.MySQLError):
-            record_error("maria", "query", f"{type(exc).__name__}: {exc}")
-            return default
-        raise exc
+    return val
     return box.get("value")
 
 
@@ -2837,8 +3137,10 @@ def natlog_atoms(
     # 是常态（实测 10 分钟 13 条不同源），只有连目的端口一起对上才是那个人。
     if dest_port not in (None, "", 0, "0"):
         dest_cond += f" AND destination_port = {int(dest_port)}"
-    rows = ch_soft(
-        f"""
+    snapshot = CURRENT_EVIDENCE.get()
+    rows = snapshot.reverse("edge", public_ip, port, moment, lo, hi, dest_ip, dest_port, limit) if snapshot else None
+    if rows is None:
+        rows = ch_soft(f"""
         SELECT toString(source_address) AS host,
                min(abs(dateDiff('second', timestamp, toDateTime('{fmt(moment)}')))) AS gap,
                count() AS c
@@ -2885,8 +3187,10 @@ def nat_atoms(
     dest_cond = f" AND toString(dest_ip) = '{check_ip(dest_ip)}'" if dest_ip else ""
     if dest_port not in (None, "", 0, "0"):
         dest_cond += f" AND dest_port = {int(dest_port)}"
-    rows = ch_soft(
-        f"""
+    snapshot = CURRENT_EVIDENCE.get()
+    rows = snapshot.reverse("iwan", public_ip, port, moment, lo, hi, dest_ip, dest_port, limit) if snapshot else None
+    if rows is None:
+        rows = ch_soft(f"""
         SELECT toString(src_ip) AS host,
                min(abs(dateDiff('second', start_time, toDateTime('{fmt(moment)}')))) AS gap,
                count() AS c,
@@ -3054,25 +3358,95 @@ def reverse_nat(
 
 
 # --------------------------------------------------------------------------
-# 并发取证据
+# 并发取证据与批内 Single-Flight 记忆化缓存（线程安全 + 单元测试桩自动隔离）
 # --------------------------------------------------------------------------
+_MEMO_LOCK = threading.Lock()
 _MEMO: dict[tuple, tuple[float, Any]] = {}
-_MEMO_MAX = 20000
-# 记住的查询结果最多用 15 分钟：跑历史某一天时数据是死的，这个上限无所谓；
-# 但万一拿它跑当天的数据，表还在更新，答案可能已经变了，不能一直用旧的。
+_MEMO_INFLIGHT: dict[tuple, list[Any]] = {}   # full_key -> [threading.Event, ok_bool, value_or_exc]
+_MEMO_MAX = 60000
 _MEMO_TTL = 900.0
+_MEMO_STATS: dict[str, int] = {"hits": 0, "misses": 0, "dedup_waits": 0}
+
+
+def _ts_bucket(val: Any, bucket_sec: int) -> int:
+    """将任意时间对象或时间字符串量化为固定秒数的整数时间桶，消除相邻几秒告警的缓存碎片化。"""
+    if val is None or bucket_sec <= 0:
+        return 0
+    try:
+        dt = parse_ts(val)
+        return int(dt.timestamp()) // int(bucket_sec)
+    except Exception:  # noqa: BLE001
+        return hash(str(val))
+
+
+_FN_TOKENS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_FN_TOKEN_SEQ = 0
+_FN_TOKEN_LOCK = threading.Lock()
+
+
+def _fn_token(fn: Any) -> int:
+    """为每个可调用对象分配单调递增唯一令牌（解决 CPython 匿名 lambda 释放后内存地址复用导致的 id() ABA 碰撞）。"""
+    global _FN_TOKEN_SEQ
+    if fn is None:
+        return 0
+    tok = _FN_TOKENS.get(fn)
+    if tok is not None:
+        return tok
+    with _FN_TOKEN_LOCK:
+        tok = _FN_TOKENS.get(fn)
+        if tok is None:
+            _FN_TOKEN_SEQ += 1
+            tok = _FN_TOKEN_SEQ
+            try:
+                _FN_TOKENS[fn] = tok
+            except TypeError:
+                return id(fn)
+        return tok
+
+
+def _mock_signature() -> tuple[Any, ...]:
+    """捕获底层探针函数的单调唯一令牌：生产期恒定不变（零开销共享缓存），单测替换 lambda 时 100% 隔离。"""
+    g = globals()
+    return (
+        _fn_token(ch), _fn_token(ch_soft), _fn_token(ch2), _fn_token(ch2_soft), _fn_token(ch2_probe),
+        _fn_token(maria), _fn_token(maria_soft),
+        _fn_token(g.get("device_ledger")),
+        _fn_token(g.get("nat_atoms")),
+        _fn_token(g.get("identity_by_ip")),
+        _fn_token(g.get("appears_as_nat_carrier")),
+        _fn_token(g.get("is_nat_egress")),
+        _fn_token(g.get("is_nat_middle")),
+        _fn_token(g.get("wlan_crosscheck")),
+        _fn_token(g.get("wired_crosscheck")),
+        bool(getattr(config, "DEVICE_DB", True)),
+    )
+
+
+def clear_caches() -> None:
+    """清空全部进程内查询记忆化缓存与台账缓存（跨日切换或压测重置时调用）。"""
+    global _NETDEV_DIR_CACHE
+    with _MEMO_LOCK:
+        _MEMO.clear()
+        _MEMO_STATS["hits"] = 0
+        _MEMO_STATS["misses"] = 0
+        _MEMO_STATS["dedup_waits"] = 0
+    _LEDGER_CACHE.clear()
+    with _NETDEV_DIR_LOCK:
+        _NETDEV_DIR_CACHE = None
+
+
+def cache_stats() -> dict[str, int]:
+    with _MEMO_LOCK:
+        return {
+            "entries": len(_MEMO),
+            "hits": _MEMO_STATS["hits"],
+            "misses": _MEMO_STATS["misses"],
+            "dedup_waits": _MEMO_STATS["dedup_waits"],
+        }
 
 
 def pmap(fns: list, workers: int = 8) -> list:
-    """并发执行一组无参函数，按原顺序返回结果。
-
-    一份报告里的证据源彼此独立（认证库归属、受击画像、扩散、封禁……），
-    串着问的时候时间几乎全花在等网络返回；并发发出去，谁先回来都行。
-    实测入向报告 12 秒里数据库占了 11.4 秒、且全是串行等待。
-
-    单个失败不影响其它：异常就地吞成 None，由调用方按"这一路没证据"处理。
-    调用方对返回 None 必须能兜住（这些函数本来就允许返回空）。
-    """
+    """并发执行一组无参函数，按原顺序返回结果。"""
     from concurrent.futures import ThreadPoolExecutor
 
     if not fns:
@@ -3084,7 +3458,7 @@ def pmap(fns: list, workers: int = 8) -> list:
             return [None]
     out: list = [None] * len(fns)
     with ThreadPoolExecutor(max_workers=min(workers, len(fns))) as pool:
-        futures = [pool.submit(fn) for fn in fns]
+        futures = [pool.submit(copy_context().run, fn) for fn in fns]
         for idx, fut in enumerate(futures):
             try:
                 out[idx] = fut.result()
@@ -3093,31 +3467,91 @@ def pmap(fns: list, workers: int = 8) -> list:
     return out
 
 
-def memo(key: tuple, fn):
-    """同一进程内记住一次查询结果。
+def memo(
+    key: tuple,
+    fn,
+    *,
+    ttl: float | None = None,
+    cache_none: bool = True,
+    cache_predicate=None,
+    copy_result: bool = False,
+):
+    """线程安全且支持并发 Single-Flight 合并的进程内查询缓存。
 
-    同一份跑批里，一个出口地址会被几十份报告反复问"你是不是共用出口"——
-    210.45.118.13 一天出了 37 份报告，就是同样两个问题问 37 次。
-    跑批过程中底层数据不会变，记住是安全的；上限到了就整体清空。
+    - 多 Worker 线程在同一时刻查询同一个未缓存键时，只向数据库发 1 次请求，其余线程等待共享结果；
+    - `cache_none=False` 或 `cache_predicate(val)==False` 时拒绝缓存异常/故障态（Fail-Closed）；
+    - `copy_result=True` 时对可变字典/列表做深拷贝隔离，防止调用方原地修改污染缓存。
     """
-    hit = _MEMO.get(key)
-    if hit is not None and time.time() - hit[0] < _MEMO_TTL:
-        return hit[1]
-    value = fn()
-    if len(_MEMO) >= _MEMO_MAX:
-        _MEMO.clear()
-    _MEMO[key] = (time.time(), value)
-    return value
+    snapshot = CURRENT_EVIDENCE.get()
+    full_key = (_mock_signature(), snapshot.token if snapshot else None, key)
+    active_set = getattr(_LOCAL, "memo_active", None)
+    if active_set is None:
+        active_set = set()
+        _LOCAL.memo_active = active_set
+    # 防止同线程同键递归死锁
+    if full_key in active_set:
+        val = fn()
+        return copy.deepcopy(val) if copy_result else val
+
+    now_ts = time.time()
+    wait_slot: list[Any] | None = None
+    is_leader = False
+
+    with _MEMO_LOCK:
+        hit = _MEMO.get(full_key)
+        if hit is not None and now_ts < hit[0]:
+            _MEMO_STATS["hits"] += 1
+            return copy.deepcopy(hit[1]) if copy_result else hit[1]
+        inflight = _MEMO_INFLIGHT.get(full_key)
+        if inflight is not None:
+            _MEMO_STATS["dedup_waits"] += 1
+            wait_slot = inflight
+        else:
+            _MEMO_STATS["misses"] += 1
+            wait_slot = [threading.Event(), False, None]
+            _MEMO_INFLIGHT[full_key] = wait_slot
+            is_leader = True
+
+    if not is_leader:
+        assert wait_slot is not None
+        wait_slot[0].wait(timeout=120.0)
+        if wait_slot[1]:
+            return copy.deepcopy(wait_slot[2]) if copy_result else wait_slot[2]
+        val = fn()
+        return copy.deepcopy(val) if copy_result else val
+
+    eff_ttl = float(ttl if ttl is not None else getattr(config, "BATCH_MEMO_TTL", _MEMO_TTL))
+    active_set.add(full_key)
+    try:
+        value = fn()
+        should_store = (value is not None or cache_none) and (
+            cache_predicate is None or bool(cache_predicate(value))
+        )
+        with _MEMO_LOCK:
+            if should_store:
+                if len(_MEMO) >= _MEMO_MAX:
+                    _MEMO.clear()
+                _MEMO[full_key] = (time.time() + eff_ttl, copy.deepcopy(value) if copy_result else value)
+            wait_slot[1] = True
+            wait_slot[2] = value
+            _MEMO_INFLIGHT.pop(full_key, None)
+            wait_slot[0].set()
+        return copy.deepcopy(value) if copy_result else value
+    except BaseException:
+        with _MEMO_LOCK:
+            _MEMO_INFLIGHT.pop(full_key, None)
+            wait_slot[0].set()
+        raise
+    finally:
+        active_set.discard(full_key)
 
 
 def nat_sharing(public_ip: str, t0: Any, t1: Any) -> int:
-    """该公网 IP 在窗口内被多少个内网用户共用（归因可信度指标）。
-
-    两张流表覆盖不同设备，取最大值而不是相加：同一个出口不会同时出现在两边，
-    但万一将来重复采集，相加会凭空翻倍。
-    """
-    return memo(("sharing", public_ip, str(t0), str(t1)),
-                lambda: _nat_sharing_uncached(public_ip, t0, t1))
+    """该公网 IP 在窗口内被多少个内网用户共用（12 小时窗口按 1 小时分桶缓存，消除同出口按秒碎片重复扫百亿流表）。"""
+    return memo(
+        ("sharing", public_ip, _ts_bucket(t0, 3600), _ts_bucket(t1, 3600)),
+        lambda: _nat_sharing_uncached(public_ip, t0, t1),
+    )
 
 
 def _nat_sharing_uncached(public_ip: str, t0: Any, t1: Any) -> int:
@@ -3160,11 +3594,17 @@ def appears_as_nat_carrier(ip: str, t0: Any, t1: Any) -> bool | None:
     误判成独立服务器，上层就会按 IP 把同一出口下别人的告警一起标成已处理。
     宁可返回 None 让上层保守处理，也不要猜一个 False 出来。
     """
-    return memo(("carrier", ip, str(t0), str(t1)),
-                lambda: _carrier_uncached(ip, t0, t1))
+    return memo(
+        ("carrier", ip, _ts_bucket(t0, 3600), _ts_bucket(t1, 3600)),
+        lambda: _carrier_uncached(ip, t0, t1),
+        cache_none=False,
+    )
 
 
 def _carrier_uncached(ip: str, t0: Any, t1: Any) -> bool | None:
+    snapshot = CURRENT_EVIDENCE.get()
+    if snapshot and snapshot.carrier(ip, t0, t1):
+        return True
     # 两张流表都要看。只查 iwan_flow 会把 210.45.118.x（eduroam 出口）
     # 判成"不是出口"，上层就会按 IP 把整条出口下别人的告警一起标成已处理。
     #
@@ -3239,15 +3679,19 @@ def identity_by_ip(ip: str, t0: Any, t1: Any, at: Any = None,
     这里记住结果（返回浅拷贝，避免调用方改了字典影响下一次），一次报告里
     十几次重复查询就只剩第一次真的走数据库。
     """
-    key = ("ident", ip, str(t0), str(t1), str(at), tol)
-    hit = _MEMO.get(key)
-    if hit is not None and time.time() - hit[0] < _MEMO_TTL:
-        return dict(hit[1]) if hit[1] else None
-    value = _identity_by_ip_uncached(ip, t0, t1, at=at, tol=tol)
-    if len(_MEMO) >= _MEMO_MAX:
-        _MEMO.clear()
-    _MEMO[key] = (time.time(), value)
-    return dict(value) if value else None
+    t0s, t1s = fmt(parse_ts(t0)), fmt(parse_ts(t1))
+    ats = fmt(parse_ts(at)) if at is not None else ""
+    err_before = len(_error_bag())
+
+    def _calc():
+        return _identity_by_ip_uncached(ip, t0s, t1s, at=(ats or None), tol=tol)
+
+    return memo(
+        ("ident", ip, t0s, t1s, ats, tol),
+        _calc,
+        cache_predicate=lambda _v: len(_error_bag()) == err_before,
+        copy_result=True,
+    )
 
 
 def _wireless_owner(rows: list[Any], at: Any, span: int, tolerance: int) -> list[tuple[str, str]]:
@@ -3293,12 +3737,13 @@ def _identity_by_ip_uncached(ip: str, t0: Any, t1: Any, at: Any = None,
     ats = fmt(parse_ts(at)) if at is not None else None
     tolerance = config.NAT_MATCH_TOLERANCE if tol is None else int(tol)
     stitch = int(getattr(config, "WIRELESS_SESSION_GAP", 1500))
+    snapshot = CURRENT_EVIDENCE.get()
+    cover, start = (ats, ats) if ats else (t1s, t0s)
 
     def _history(cur):
         # 有 at 时要求会话区间包住该时刻；否则退回"区间与窗口有交集"。
         # 取多行再挑：认证库里有 username 为空的历史行（未认证/认证中），
         # 它们的 last_time 往往更晚，只取一行会把真正的账号盖掉。
-        cover, start = (ats, ats) if ats else (t1s, t0s)
         cur.execute(
             """
             SELECT username, mac, ac, ap, status FROM host_histories
@@ -3322,6 +3767,9 @@ def _identity_by_ip_uncached(ip: str, t0: Any, t1: Any, at: Any = None,
     def _wlan():
         # 取原始记录而不是"最近一条"：判断在线要拿前后两条记录拼区间，
         # 只看一条等于又退回点匹配。
+        rows = snapshot.wireless(ip, w0, w1) if snapshot else None
+        if rows is not None:
+            return rows
         return ch_soft(
             sql=f"""
             SELECT username, user_mac, toString(timestamp)
@@ -3348,8 +3796,12 @@ def _identity_by_ip_uncached(ip: str, t0: Any, t1: Any, at: Any = None,
             return cur.fetchone()
         return maria_soft(_location)
 
+    def _history_rows():
+        rows = snapshot.history(ip, start, cover) if snapshot else None
+        return rows if rows is not None else maria_soft(_history) or []
+
     hist_rows, rows, loc_row = pmap([
-        lambda: maria_soft(_history) or [],
+        _history_rows,
         _wlan,
         _location_row,
     ], workers=3)
@@ -3986,6 +4438,14 @@ def ip_exclusive(ip: Any, t0: Any, t1: Any, account: str | None = None) -> bool 
     except (ValueError, TypeError):
         return False
     t0s, t1s = fmt(parse_ts(t0)), fmt(parse_ts(t1))
+    return memo(
+        ("ip_excl", addr, t0s, t1s, str(account or "")),
+        lambda: _ip_exclusive_uncached(addr, t0s, t1s, account),
+        cache_none=False,
+    )
+
+
+def _ip_exclusive_uncached(addr: str, t0s: str, t1s: str, account: str | None = None) -> bool | None:
 
     def _wlan() -> set[str] | None:
         try:
@@ -4061,6 +4521,16 @@ def live_runs(ip: Any, username: str, t0: Any, t1: Any) -> list[tuple[str, str]]
     except (ValueError, TypeError):
         return []
     t0s, t1s = fmt(parse_ts(t0)), fmt(parse_ts(t1))
+    err_before = len(_error_bag())
+    return memo(
+        ("live_runs", addr, str(username), t0s, t1s),
+        lambda: _live_runs_uncached(addr, username, t0, t1, t0s, t1s),
+        cache_predicate=lambda _v: len(_error_bag()) == err_before,
+        copy_result=True,
+    )
+
+
+def _live_runs_uncached(addr: str, username: str, t0: Any, t1: Any, t0s: str, t1s: str) -> list[tuple[str, str]]:
     tol = int(config.NAT_MATCH_TOLERANCE)
     stitch = int(getattr(config, "WIRELESS_SESSION_GAP", 1500))
 
@@ -4295,6 +4765,16 @@ def identity_by_mac(mac: str, limit: int = 6) -> list[dict[str, Any]]:
     key = re.sub(r"[^0-9a-fA-F]", "", str(mac or "")).lower()
     if len(key) != 12:
         return []
+    err_before = len(_error_bag())
+    return memo(
+        ("id_mac", key, int(limit)),
+        lambda: _identity_by_mac_uncached(key, limit),
+        cache_predicate=lambda _v: len(_error_bag()) == err_before,
+        copy_result=True,
+    )
+
+
+def _identity_by_mac_uncached(key: str, limit: int = 6) -> list[dict[str, Any]]:
 
     _bad_u = {"n/a", "n\\a", "none", "null", "-", "unknown"}
 
@@ -4478,30 +4958,40 @@ def auth_coverage(ip: str, t0: Any, t1: Any) -> bool | None:
         # default=None：失败时返回 None，而不是 False
         return maria_soft(run, default=None)
 
-    return memo(("coverage", ip, str(t0), str(t1)), _ask)
+    return memo(("coverage", ip, _ts_bucket(t0, 1800), _ts_bucket(t1, 1800)), _ask, cache_none=False)
 
 
 def resolve_identity(
     ip: str, port: Any = None, t0: Any = None, t1: Any = None, at: Any = None,
     dest_ip: str | None = None, force_nat: bool = False, *, direct_only: bool = False,
 ) -> dict[str, Any]:
-    """完整身份定位：先直连命中，失败再反向 NAT 还原 CGNAT 后重查。
+    """完整身份定位（带批内精确记忆化缓存：同批次跑完后的 claim_audit 时刻级复核可直接复用回执，若有底层查询错误则拒绝缓存）。"""
+    if t0 is None or t1 is None:
+        raise ValueError("resolve_identity 需要时间窗")
+    t0s, t1s = fmt(parse_ts(t0)), fmt(parse_ts(t1))
+    ats = fmt(parse_ts(at)) if at is not None else ""
+    norm_port = str(port if port not in (None, "", 0, "0") else "")
+    norm_dest = str(dest_ip or "").strip()
+    # 若查询针对近 15 分钟内的实时告警，TTL 收紧到 300s；历史跑批窗口使用 BATCH_MEMO_TTL (默认 1 小时)
+    is_recent = False
+    with contextlib.suppress(Exception):
+        ref_chk = parse_ts(ats or t1s)
+        is_recent = (datetime.now() - ref_chk).total_seconds() < 900
+    eff_ttl = 300.0 if is_recent else float(getattr(config, "BATCH_MEMO_TTL", 3600.0))
+    err_before = len(_error_bag())
+    return memo(
+        ("resolve_id", str(ip).strip(), norm_port, t0s, t1s, ats, norm_dest, bool(force_nat), bool(direct_only)),
+        lambda: _resolve_identity_uncached(ip, port, t0, t1, at, dest_ip, force_nat, direct_only=direct_only),
+        ttl=eff_ttl,
+        cache_predicate=lambda _v: len(_error_bag()) == err_before,
+        copy_result=True,
+    )
 
-    Args:
-        at: 告警发生的具体时刻。给出时，NAT 候选优先选择「时间区间覆盖该时刻」的映射，
-            避免把半小时后才在这条映射上的另一个用户算到告警头上。
-        direct_only: 调度器已用有时段的证据确认固定公网地址，仍按告警时刻核对认证会话。
 
-    Returns:
-        {
-          "target_ip": 告警里的 IP,
-          "chain": [人类可读的定位路径],
-          "cgnat_ip": 还原出的 CGNAT 地址（若有）,
-          "identity": identity_by_ip 的结果,
-          "confidence": "exact" | "account_only" | "none",
-          "candidates": 反向 NAT 的其他候选,
-        }
-    """
+def _resolve_identity_uncached(
+    ip: str, port: Any = None, t0: Any = None, t1: Any = None, at: Any = None,
+    dest_ip: str | None = None, force_nat: bool = False, *, direct_only: bool = False,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "target_ip": ip,
         "chain": [],

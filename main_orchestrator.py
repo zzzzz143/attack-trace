@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+from contextvars import copy_context
 import hashlib
 import json
 import os
@@ -36,6 +37,7 @@ from typing import Any, Iterable
 
 import config
 import alert_aggregation as aggregation
+import evidence_snapshot
 import graph
 from nat_forward import ForwardNatSearch
 import utils
@@ -524,7 +526,7 @@ def claim(conn: sqlite3.Connection, alert_date: str, limit: int, worker_id: str,
           categories: list[str] | None = None,
           only: list[str] | None = None,
           severities: list[str] | None = None, *,
-          require_members: bool = False) -> list[dict[str, Any]]:
+          require_members: bool = False, reserve: bool = True) -> list[dict[str, Any]]:
     """取走一批任务并打上租约。租约 = 这条任务允许被占用多久。
 
     排序用「风险分 + 类别修正」：分数相当时入侵优先、违规外联靠后。
@@ -557,7 +559,8 @@ def claim(conn: sqlite3.Connection, alert_date: str, limit: int, worker_id: str,
         marks = ",".join("?" for _ in severities)
         where += f" AND upper(coalesce(severity, '')) IN ({marks})"
         params.extend(severities)
-    conn.execute("BEGIN IMMEDIATE")
+    if reserve:
+        conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
         f"""SELECT * FROM daily_events
            WHERE {where}
@@ -571,6 +574,8 @@ def claim(conn: sqlite3.Connection, alert_date: str, limit: int, worker_id: str,
            LIMIT ?""",
         (*params, limit),
     ).fetchall()
+    if not reserve:
+        return [dict(row) for row in rows]
     if not rows:
         conn.commit()
         return []
@@ -2010,7 +2015,8 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         categories: list[str] | None = None,
         out_dir: str | None = None,
         only: list[str] | None = None,
-        severities: list[str] | None = None, *, queued_only: bool = False) -> dict[str, Any]:
+        severities: list[str] | None = None, *, queued_only: bool = False,
+        snapshot_path: str | None = None) -> dict[str, Any]:
     limit = limit if limit is not None else config.MAX_EVENTS_PER_RUN
     concurrency = concurrency or config.WORKER_CONCURRENCY
     now = datetime.now()
@@ -2089,6 +2095,21 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         utils.log(f"[*] 已出过报告的账号 {resumed} 个：当日后续告警只做轻量归属，不重跑全流程")
 
     worker_id = f"w{uuid.uuid4().hex[:6]}"
+    snapshot_metrics = {}
+    if snapshot_path:
+        try:
+            preview = [] if Path(snapshot_path).is_file() else claim(
+                conn, alert_date, limit, worker_id, categories, only, severities,
+                require_members=True, reserve=False,
+            )
+            alerts = (alert for ev in preview
+                      if ev["direction"] == "OUTBOUND" and ev["identity_mode"] == "nat"
+                      for alert in aggregation.pending_members(conn, ev["fingerprint"]))
+            snapshot_metrics = evidence_snapshot.prepare(snapshot_path, alert_date, alerts)
+        except Exception:
+            conn.close()
+            raise
+        utils.log(f"[*] 证据快照就绪（建库 {snapshot_metrics['snapshot_build_seconds']} 秒）")
     jobs = [{"event": ev, "kind": route(ev), "report_dir": str(report_dir)}
             for ev in claim(conn, alert_date, limit, worker_id, categories, only, severities, require_members=True)]
     fixed_assets = prepare_fixed_assets(jobs, aggregation.load_roles(config.BASE_DIR))
@@ -2112,8 +2133,9 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
             if (config.NAT_FORWARD_ENABLED and job["kind"] == "outbound"
                     and job["event"]["identity_mode"] in ("nat", "unknown")):
                 job["forward_nat"] = forward
-        with forward, futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-            future_map = {pool.submit(run_job, job): job for job in jobs}
+        with (evidence_snapshot.open_snapshot(snapshot_path, alert_date) as snapshot,
+              forward, futures.ThreadPoolExecutor(max_workers=concurrency) as pool):
+            future_map = {pool.submit(copy_context().run, run_job, job): job for job in jobs}
             try:
                 for fut in futures.as_completed(future_map, timeout=budget):
                     ev = future_map[fut]["event"]
@@ -2184,6 +2206,8 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
 
         for event, receipt in forward_reports:
             settle_forward(conn, event, receipt, forward)
+        if snapshot is not None:
+            snapshot_metrics.update(snapshot.metrics)
 
     elapsed = time.time() - started
     left = conn.execute(
@@ -2201,7 +2225,18 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         "fixed_asset_trace_calls": sum(asset.lookups for asset in fixed_assets),
         "fixed_asset_trace_reuses": sum(asset.reuses for asset in fixed_assets),
     }
+    c_stats = utils.cache_stats()
     fixed_metrics.update(forward.metrics())
+    fixed_metrics.update(snapshot_metrics)
+    fixed_metrics.update(
+        memo_hits=c_stats["hits"],
+        memo_misses=c_stats["misses"],
+        memo_dedup_waits=c_stats["dedup_waits"],
+    )
+    if c_stats["hits"] or c_stats["dedup_waits"]:
+        utils.log(
+            f"[*] 批内查询缓存：命中 {c_stats['hits']} 次 / 并发合并 {c_stats['dedup_waits']} 次 / 实际穿透 {c_stats['misses']} 次"
+        )
     for name, value in fixed_metrics.items():
         metric(conn, run_id, "dispatch", name, value)
     metric(conn, run_id, "dispatch", "elapsed_sec", elapsed)
@@ -2285,6 +2320,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="并发 worker 数")
     parser.add_argument("--dry-run", action="store_true", help="只降噪打分，不写库、不分析")
     parser.add_argument("--queued-only", action="store_true", help="处理本地已有的当日聚合队列，直接进入取证")
+    parser.add_argument("--evidence-snapshot", metavar="文件",
+                        help="读本地 DuckDB 证据快照；文件不存在时按本批待查 NAT 告警构建")
     parser.add_argument("--watchdog", action="store_true", help="只做僵尸任务回收，不分析")
     parser.add_argument("--handoff", action="store_true", help="列出待人工处理的任务")
     parser.add_argument("--skip-preflight", action="store_true",
@@ -2452,6 +2489,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.queued_only and args.dry_run:
         parser.error("--queued-only 和 --dry-run 不能同时使用")
     run_options = {"queued_only": True} if args.queued_only else {}
+    if args.evidence_snapshot:
+        run_options["snapshot_path"] = args.evidence_snapshot
     run_started = fmt(datetime.now())
 
     summary = run(args.date, args.limit, args.dry_run, args.concurrency, categories,
@@ -2469,13 +2508,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             ev_path = base_out / f"认领清单_{day}.md"
             rep_scope = str(base_out)
-        return claim_audit.audit_claims(
-            db_path=config.STATE_DB,
-            report_dir=rep_scope,
-            evidence=str(ev_path),
-            reset_bad=True,
-            since=run_started,   # 只核这一轮产生的认领，历史认领不重算
-        )
+        with evidence_snapshot.open_snapshot(args.evidence_snapshot, day):
+            return claim_audit.audit_claims(
+                db_path=config.STATE_DB,
+                report_dir=rep_scope,
+                evidence=str(ev_path),
+                reset_bad=True,
+                since=run_started,   # 只核这一轮产生的认领，历史认领不重算
+            )
 
     if args.until_done and not args.dry_run:
         started = time.time()
