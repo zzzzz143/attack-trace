@@ -111,7 +111,7 @@ WAF 数据恢复后想加回来：先确认这两张表真有当天数据，再�
 
 重跑某一批历史报告用 `--only-file`，避免被队列里的高分事件挤掉
 
-已准备好同一日期的本地 `state.db` 时，`--queued-only` 可直接处理本地队列，按需向配置的数据源查取证据。配合独立的 `STATE_DB` 和 `--out` 可对照 Worker 数量及 `DB_PARALLEL_MAX`。
+已准备好同一日期的本地 `state.db` 时，`--queued-only` 可直接处理本地队列，按需向配置的数据源查取证据。用独立的 `STATE_DB` 和 `--out` 隔离对照实验。`--concurrency` 控制 Worker 数，`CH1_PARALLEL_MAX`、`CH2_PARALLEL_MAX` 和 `MARIA_PARALLEL_MAX` 分别控制日志库、设备库和认证库的并发查询上限。
 
 安装 `requirements-evidence.txt` 中的 DuckDB 依赖后，可在历史跑批中传入 `--evidence-snapshot /path/date.duckdb`。路径不存在时，按本批待处理的出向 NAT 告警批量预取窄窗映射，再按候选内网 IP 取认证历史和无线记录。已存在的同日快照会以只读模式打开，未覆盖的键和时间、超时或被截断的预取范围由原查询路径补证。快照按完整的单源查询结果记录覆盖，包含认证证据，应存放在私有位置。补录历史日志后用新路径重建同日快照。
 
