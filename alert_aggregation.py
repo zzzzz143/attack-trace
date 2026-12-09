@@ -327,6 +327,7 @@ def apply_members(event, alerts):
     if alerts:
         last=alerts[-1]
         event.update(first_seen=alerts[0].time,last_seen=last.time,src_port=last.src_port,
+                     anchor_alert_key=last.key,
                      application=last.application,http_host=last.http_host,
                      event_count=sum(alert.count for alert in alerts),src_port_count=len({alert.src_port for alert in alerts}))
     return event
@@ -364,7 +365,7 @@ def add_report(conn, report_path, evidence, *, allowed, event_date=None):
     changed=Counter()
     for raw_id, number in evidence.items():
         row=conn.execute("""SELECT a.event_id,a.hits,a.covered,e.alert_date,e.state,e.identity_mode,
-                   e.identity_scope,e.src_ip,e.dst_ip
+                   e.identity_scope,e.src_ip,e.dst_ip,a.alert_key,e.direction
             FROM event_alerts AS a JOIN daily_events AS e ON e.fingerprint=a.event_id
             WHERE a.alert_key=?""",(raw_id,)).fetchone()
         if not row or (event_date and row[3]!=event_date) or not allowed(row):

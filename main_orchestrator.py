@@ -37,6 +37,7 @@ from typing import Any, Iterable
 import config
 import alert_aggregation as aggregation
 import graph
+from nat_forward import ForwardNatSearch
 import utils
 import attack_chain
 from analyze_inbound import analyze_inbound
@@ -191,6 +192,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
            WHERE state = 'pending' AND (analysis_kind IS NOT NULL OR is_processed != 0)"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pending ON daily_events (alert_date, state, risk_score DESC)")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_outbound_nat_time ON daily_events (alert_date, last_seen)
+                    WHERE direction='OUTBOUND' AND identity_mode='nat'""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lease ON daily_events (state, lease_until)")
     conn.commit()
 
@@ -849,6 +852,41 @@ def _handoff(conn: sqlite3.Connection, ev: dict[str, Any], reason: str, report_p
     )
 
 
+def _refresh_related(conn, changed, report_path, now, *, except_event=None):
+    for event_id in changed:
+        if event_id == except_event:
+            continue
+        total, covered = aggregation.refresh_group(conn, event_id)
+        if total and covered == total:
+            conn.execute("""UPDATE daily_events SET state='done',is_processed=1,processed_at=?,
+                analysis_kind='related',report_path=?,note=?,attempts=0 WHERE fingerprint=?""",
+                (now, report_path, "原始告警明细已覆盖", event_id))
+        else:
+            conn.execute("UPDATE daily_events SET note=?,report_path=? WHERE fingerprint=?",
+                         (f"报告明细覆盖 {covered}/{total} 条，余下待处理", report_path, event_id))
+
+
+def settle_forward(conn, event, receipt, forward):
+    account = receipt.get("forward_account")
+    if not account or receipt.get("error") or not forward.has_proofs(account):
+        return 0
+    path = receipt.get("report_path")
+    reported = aggregation.reported_alerts(path)
+    if not reported:
+        return 0
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        changed = aggregation.add_report(
+            conn, path, reported, event_date=event["alert_date"],
+            allowed=lambda row: row["state"] == PENDING and row["direction"] == "OUTBOUND"
+            and row["identity_mode"] == "nat" and forward.can_cover(row["alert_key"], account, event),
+        )
+        _refresh_related(conn, changed, path, fmt(datetime.now()))
+    covered = sum(changed.values())
+    forward.covered += covered
+    return covered
+
+
 def settle(conn: sqlite3.Connection, ev: dict[str, Any], res: dict[str, Any]) -> int:
     """只结算报告附带的原始告警。剩余告警继续排队或明确移交。"""
     now = fmt(datetime.now())
@@ -882,17 +920,7 @@ def settle(conn: sqlite3.Connection, ev: dict[str, Any], res: dict[str, Any]) ->
 
         changed = aggregation.add_report(conn, report_path, reported, allowed=allowed,
                                          event_date=current["alert_date"])
-        for event_id in changed:
-            if event_id==fp:
-                continue
-            total,covered=aggregation.refresh_group(conn,event_id)
-            if total and covered==total:
-                conn.execute("""UPDATE daily_events SET state='done',is_processed=1,processed_at=?,
-                    analysis_kind='related',report_path=?,note=?,attempts=0 WHERE fingerprint=?""",
-                    (now,report_path,"原始告警明细已覆盖",event_id))
-            else:
-                conn.execute("UPDATE daily_events SET note=?,report_path=? WHERE fingerprint=?",
-                             (f"报告明细覆盖 {covered}/{total} 条，余下待处理",report_path,event_id))
+        _refresh_related(conn, changed, report_path, now, except_event=fp)
 
         total,covered=aggregation.refresh_group(conn,fp)
         complete=bool(total and total==covered)
@@ -1799,7 +1827,8 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     # 优先用 identity_port：它是聚合时按端口拆出来的真实 NAT 端口。
     # 老数据没有这个字段，退回 any(SrcPort)（可能不准，但比没有强）。
     fixed_options = {"direct_only": True} if fixed_asset is not None else {}
-    ident = utils.resolve_identity(
+    forward = job.get("forward_nat") if ev.get("identity_mode") == "nat" else None
+    ident = (forward.identity_for(ev) if forward is not None else None) or utils.resolve_identity(
         ev["src_ip"], ev.get("identity_port") or ev["src_port"],
         parse_ts(ev["last_seen"]) - timedelta(hours=config.WINDOW_HOURS),
         parse_ts(ev["last_seen"]) + timedelta(hours=config.WINDOW_HOURS),
@@ -1820,6 +1849,10 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         username = None
 
     if username:
+        if (forward is not None and ident.get("outcome") == "attributed" and not ident.get("time_uncertain")
+                and not ident.get("direct") and ident.get("cgnat_ip")):
+            forward.offer(username, ev)
+            receipt["forward_account"] = username
         memo = account_memo_get(username, ev["alert_date"])
         if not ev.get("tracked") and memo and memo.get("report_path") and not memo.get("whole_ip"):
             return _merge_into_account(ev, username, memo, receipt, ident.get("cgnat_ip"))
@@ -1977,7 +2010,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         categories: list[str] | None = None,
         out_dir: str | None = None,
         only: list[str] | None = None,
-        severities: list[str] | None = None) -> dict[str, Any]:
+        severities: list[str] | None = None, *, queued_only: bool = False) -> dict[str, Any]:
     limit = limit if limit is not None else config.MAX_EVENTS_PER_RUN
     concurrency = concurrency or config.WORKER_CONCURRENCY
     now = datetime.now()
@@ -2009,7 +2042,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         utils.log(f"[*] Watchdog 回收：重新排队 {recovered['requeued']} 条，转人工 {recovered['handed_off']} 条")
     summary["recovered"] = recovered
 
-    dims = frequency_sets(d0, d1)
+    dims = {"src": set(), "dst": set(), "triple": set()} if queued_only else frequency_sets(d0, d1)
     for name, value in (("dim_a", len(dims["src"])), ("dim_b", len(dims["dst"])),
                         ("dim_c", len(dims["triple"]))):
         metric(conn, run_id, "denoise", name, value)
@@ -2018,7 +2051,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
               f"高频三元组 {len(dims['triple'])}")
 
     try:
-        events = score_events(pull_events(d0, d1), dims)
+        events = [] if queued_only else score_events(pull_events(d0, d1), dims)
     except aggregation.PullIncomplete as exc:
         summary.update(events=0, aborted="告警取数失败", pull_error=str(exc),
                        remaining=conn.execute("SELECT count(*) FROM daily_events WHERE alert_date=? AND state='pending'",
@@ -2028,7 +2061,10 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         return summary
     metric(conn, run_id, "denoise", "events", len(events))
     summary["events"] = len(events)
-    utils.log(f"[*] 降噪后事件：{len(events)} 条（耗时 {time.time() - started:.1f}s）")
+    if queued_only:
+        utils.log(f"[*] 使用 {alert_date} 的本地已聚合队列")
+    else:
+        utils.log(f"[*] 降噪后事件：{len(events)} 条（耗时 {time.time() - started:.1f}s）")
 
     if dry_run:
         pool = events
@@ -2046,7 +2082,8 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         conn.close()
         return summary
 
-    store_events(conn, events)
+    if not queued_only:
+        store_events(conn, events)
     resumed = _load_account_reports(conn, alert_date)
     if resumed:
         utils.log(f"[*] 已出过报告的账号 {resumed} 个：当日后续告警只做轻量归属，不重跑全流程")
@@ -2061,14 +2098,20 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
     utils.log(f"[*] 分诊 {len(jobs)} 条任务（并发 {concurrency}，队列待处理 {leftover} 条）")
 
     receipts: list[dict[str, Any]] = []
+    forward_reports = []
     timed_out = 0
     # 中途熔断：一批里连续几条都因为"连不上数据源"失败，说明库已经挂了。
     # 这时候剩下的几百条只会产出一堆空报告（而且每条都要跑几十秒），
     # 不如立刻停下，把没跑的任务留在队列里。
     streak = 0
+    forward = ForwardNatSearch(config.STATE_DB, worker_id, scoped=bool(only or categories or severities),
+                               enabled=bool(jobs) and config.NAT_FORWARD_ENABLED)
     if jobs:
         budget = max(config.TASK_TIMEOUT, int(len(jobs) / max(concurrency, 1) * config.TASK_TIMEOUT))
-        with futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for job in jobs:
+            if config.NAT_FORWARD_ENABLED and job["kind"] == "outbound" and job["event"]["identity_mode"] == "nat":
+                job["forward_nat"] = forward
+        with forward, futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             future_map = {pool.submit(run_job, job): job for job in jobs}
             try:
                 for fut in futures.as_completed(future_map, timeout=budget):
@@ -2082,6 +2125,9 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
                     marked = settle(conn, ev, receipt)
                     if marked < 0:
                         continue
+                    if receipt.get("forward_account") and receipt.get("report_path"):
+                        forward_reports.append((ev, receipt))
+                        marked += settle_forward(conn, ev, receipt, forward)
                     if receipt.get("account_report"):
                         save_account_report(conn, receipt.get("account"), alert_date,
                                             receipt["account_report"],
@@ -2135,6 +2181,9 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
                 timed_out = sum(1 for f in future_map if not f.done())
                 utils.log(f"[!] 批次超出总预算 {budget}s，{timed_out} 条交给 Watchdog 回收")
 
+        for event, receipt in forward_reports:
+            settle_forward(conn, event, receipt, forward)
+
     elapsed = time.time() - started
     left = conn.execute(
         "SELECT count(*) FROM daily_events WHERE alert_date = ? AND state = 'pending'", (alert_date,)
@@ -2151,6 +2200,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         "fixed_asset_trace_calls": sum(asset.lookups for asset in fixed_assets),
         "fixed_asset_trace_reuses": sum(asset.reuses for asset in fixed_assets),
     }
+    fixed_metrics.update(forward.metrics())
     for name, value in fixed_metrics.items():
         metric(conn, run_id, "dispatch", name, value)
     metric(conn, run_id, "dispatch", "elapsed_sec", elapsed)
@@ -2233,6 +2283,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--concurrency", type=int, default=config.WORKER_CONCURRENCY,
                         help="并发 worker 数")
     parser.add_argument("--dry-run", action="store_true", help="只降噪打分，不写库、不分析")
+    parser.add_argument("--queued-only", action="store_true", help="处理本地已有的当日聚合队列，直接进入取证")
     parser.add_argument("--watchdog", action="store_true", help="只做僵尸任务回收，不分析")
     parser.add_argument("--handoff", action="store_true", help="列出待人工处理的任务")
     parser.add_argument("--skip-preflight", action="store_true",
@@ -2397,10 +2448,13 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             conn.close()
 
+    if args.queued_only and args.dry_run:
+        parser.error("--queued-only 和 --dry-run 不能同时使用")
+    run_options = {"queued_only": True} if args.queued_only else {}
     run_started = fmt(datetime.now())
 
     summary = run(args.date, args.limit, args.dry_run, args.concurrency, categories,
-                  args.out, only, severities)
+                  args.out, only, severities, **run_options)
 
     def _verify_claims() -> dict[str, Any]:
         """复核这一轮产生的认领，不成立的退回队列。"""
@@ -2435,7 +2489,7 @@ def main(argv: list[str] | None = None) -> int:
                 utils.log(f"[*] 第 {rounds} 轮：还剩 {left} 条，继续")
                 before = left
                 summary = run(args.date, args.limit, False, args.concurrency, categories,
-                              args.out, only, severities)
+                              args.out, only, severities, **run_options)
                 if _pending() >= before:
                     stuck += 1
                     if stuck >= 2:

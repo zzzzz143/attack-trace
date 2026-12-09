@@ -273,6 +273,7 @@ ABORT_AFTER_CONSECUTIVE_ERRORS = _int("ABORT_AFTER_CONSECUTIVE_ERRORS", 3)
 # 借鉴 Super-agent 的调度模型：Router 只做分诊和记账，Worker 是纯函数（不碰数据库），
 # 状态全部由 Router 单点写入；Worker 崩了或超时，由 Watchdog 回收重排。
 WORKER_CONCURRENCY = _int("WORKER_CONCURRENCY", 4)   # 并发 worker 数
+NAT_FORWARD_ENABLED = _bool("NAT_FORWARD_ENABLED", True)
 TASK_TIMEOUT = _int("TASK_TIMEOUT", 240)             # 单个任务墙钟上限（秒）
 MAX_ATTEMPTS = _int("MAX_ATTEMPTS", 3)               # 同一任务最多重试几次，超限转人工
 HANDOFF_SCORE = _int("HANDOFF_SCORE", 100)           # 达到该分数且无法自动处置时转人工
@@ -466,7 +467,7 @@ CLAIM_RESET_MAX = _int("CLAIM_RESET_MAX", 3)  # 同一事件认领核对失败�
 DB_TIMEOUT = _int("DB_TIMEOUT", 20)
 # 同时在飞的数据库请求上限：报告内部会并发取证据，worker 再一乘就几十路，
 # 数据库侧会互相拖慢。设一道闸，内部并发只用来填满这条管道。
-DB_PARALLEL_MAX = _int("DB_PARALLEL_MAX", 12)          # 单次 MariaDB 查询的墙钟上限（秒）
+DB_PARALLEL_MAX = _int("DB_PARALLEL_MAX", 12)          # 每个进程共享的并发数据库请求上限
 REPORT_DIR = _str("REPORT_DIR", str(BASE_DIR / "behavior_report"))
 TRACE_REPORT_DIR = _str("TRACE_REPORT_DIR", str(BASE_DIR / "trace_report"))
 REPORT_PARTITION_BY_DATE = _bool("REPORT_PARTITION_BY_DATE", True)
