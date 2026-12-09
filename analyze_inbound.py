@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -378,6 +379,8 @@ def analyze_inbound(
     dst_port: int | None = None,
     src_port: int | None = None,
     kind: str = "inbound",
+    *,
+    fixed_device_trace: Callable[[datetime, datetime], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     window_hours = window_hours if window_hours is not None else config.WINDOW_HOURS
     base = parse_ts(alert_time)
@@ -430,7 +433,8 @@ def analyze_inbound(
                     "不能将该次受击归因到该账号"
                 )
             return who, chain_notes
-        resolved = utils.resolve_identity(victim_ip, None, t0, t1, at=base)
+        fixed_options = {"direct_only": True} if fixed_device_trace is not None else {}
+        resolved = utils.resolve_identity(victim_ip, None, t0, t1, at=base, **fixed_options)
         return resolved.get("identity"), resolved.get("chain", [])
 
     # 整天的时间范围，用来单独看"这个攻击者当天一共打到多少个目标"。
@@ -510,7 +514,12 @@ def analyze_inbound(
     # 但它在交换机 ARP/MAC 表里一定有痕迹。这张表的 MAC/接入位置要能用上它，
     # 否则同一份报告里"账号表说未查到、设备节说查到了"，两套话各说各的。
     # 共用出口不做：追出来的是 NAT 网关的 MAC，写进报告只会让人去错机房。
-    device = {} if shared_exit else utils.device_trace(victim_ip, t0s, t1s)
+    if shared_exit:
+        device = {}
+    elif fixed_device_trace is not None:
+        device = fixed_device_trace(t0, t1)
+    else:
+        device = utils.device_trace(victim_ip, t0s, t1s)
 
     # 共用出口不画溯源图：图上的"受害资产"会被读成一台机器，
     # 而它实际是上千个用户的公共出口，画出来就是误导。

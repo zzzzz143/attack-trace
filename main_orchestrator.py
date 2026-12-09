@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -275,7 +276,8 @@ def frequency_sets(d0: str, d1: str) -> dict[str, Any]:
 def pull_events(d0: str, d1: str, limit: int = 40000) -> list[dict[str, Any]]:
     alerts = aggregation.fetch_alerts(d0, d1, utils.ch, _benign_filter() or "1", ceiling=min(20000, limit))
     roles = aggregation.load_roles(config.BASE_DIR)
-    ips = {a.src_ip for a in alerts if utils.is_campus_public(a.src_ip) and not utils.is_cgnat(a.src_ip)}
+    ips = {a.src_ip for a in alerts if utils.is_campus_public(a.src_ip) and not utils.is_cgnat(a.src_ip)
+           and not aggregation.observed_role(roles, a.src_ip, a.time)[0]}
     leases = aggregation.read_leases(ips, d0, d1, utils.maria_soft)
     nat_ranges = aggregation.read_nat_windows(alerts, roles, utils.ch)
     return aggregation.group_alerts(alerts, d0[:10], roles, leases, nat_ranges,
@@ -995,7 +997,8 @@ def _inner_candidates(ident: dict[str, Any] | None, exclude: str) -> list[str]:
 
 def _device_section(ev: dict[str, Any],
                     ident: dict[str, Any] | None = None,
-                    carrier: bool | None = None) -> dict[str, Any] | None:
+                    carrier: bool | None = None,
+                    fixed_asset: FixedAssetEvidence | None = None) -> dict[str, Any] | None:
     """设备侧追溯：地址 → ARP 里的 MAC → 交换机端口 → 物理位置。
 
     "查不到账号"不等于"查不到东西"：直接分配公网地址的主机本来就没有登录记录，
@@ -1026,7 +1029,8 @@ def _device_section(ev: dict[str, Any],
     if carrier is True or utils.is_shared_nat(ev["src_ip"], ev.get("last_seen")) or utils.is_guest_nat(ev["src_ip"]):
         return {"error": "NAT 还原后的内网地址在设备库无 ARP 记录", "inner_tried": inner[:2]} if inner else None
 
-    dev = utils.device_trace(ev["src_ip"], t0, t1)
+    dev = (fixed_asset.trace_device(t0, t1) if fixed_asset is not None
+           else utils.device_trace(ev["src_ip"], t0, t1))
     if dev and inner:
         dev["inner_tried"] = inner[:2]
     return dev
@@ -1050,6 +1054,7 @@ REASONS = {
     "not_nat": "该地址没有任何 NAT 映射记录（±24 小时内 iwan_flow、nat_logs 均为空），"
                "也不在配置的出口段内，可以确定它不是 CGNAT 用户；"
                "但「固定设备」还是「固定 IP 账号」，仅凭这一点判不了",
+    "fixed_public": "告警时段的证据支持该地址固定使用，本次未定位到账号或具体设备。",
 }
 TITLES = {
     "unresolved": "身份未能归属的告警",
@@ -1677,6 +1682,70 @@ def save_account_report(conn: sqlite3.Connection, account: str, alert_date: str,
     conn.commit()
 
 
+class FixedAssetEvidence:
+    """Share positive device observations for one address, day and verified period."""
+
+    def __init__(self, ip: str, first: str, last: str) -> None:
+        self.ip = ip
+        self.first = first
+        self.last = last
+        self.lookups = 0
+        self.reuses = 0
+        self._observations: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def trace_device(self, t0: datetime, t1: datetime) -> dict[str, Any]:
+        first = max(fmt(t0), self.first)
+        last = min(fmt(t1), self.last)
+        with self._lock:
+            for seen, observation in self._observations.items():
+                if first <= seen <= last:
+                    self.reuses += 1
+                    return deepcopy(observation)
+
+            self.lookups += 1
+            observation = utils.device_trace(self.ip, t0, t1)
+            seen = str(observation.get("mac_observed_at") or "")[:19]
+            if (first <= seen <= last and seen == str(observation.get("arp_time") or "")[:19]
+                    and observation.get("mac")
+                    and not observation.get("error") and not observation.get("query_failed")):
+                self._observations[seen] = deepcopy(observation)
+            return observation
+
+
+def prepare_fixed_assets(jobs: list[dict[str, Any]], roles: dict) -> list[FixedAssetEvidence]:
+    """Attach reusable device evidence to eligible jobs without combining events."""
+    assets: dict[tuple[str, str, str, str], FixedAssetEvidence] = {}
+    for job in jobs:
+        ev = job["event"]
+        kind = job["kind"]
+        if kind == "inbound":
+            ip = ev["dst_ip"]
+        elif kind == "outbound" and ev.get("identity_mode") == "stable":
+            ip = ev["src_ip"]
+        else:
+            continue
+
+        evidence = roles.get(ip, {})
+        if not evidence.get("stable") or not ev.get("tracked"):
+            continue
+        if utils.single_host_class(ip) not in (2, 3) or utils.is_guest_nat(ip) or utils.ip_verdict(ip).get("shared"):
+            continue
+
+        for first, last, *_ in evidence["stable"]:
+            if not first <= ev["first_seen"] <= ev["last_seen"] <= last:
+                continue
+            # A shared observation anywhere in this period invalidates reuse across it.
+            if any(lo <= last and first <= hi for lo, hi, *_ in evidence.get("shared", ())):
+                continue
+            key = (ev["alert_date"], ip, first, last)
+            if key not in assets:
+                assets[key] = FixedAssetEvidence(ip, first, last)
+            job["fixed_asset"] = assets[key]
+            break
+    return list(assets.values())
+
+
 def run_job(job: dict[str, Any]) -> dict[str, Any]:
     """Worker 主体。约定：只看 job，只写文件，绝不写状态库。"""
     ev = job["event"]
@@ -1686,6 +1755,7 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     # 指纹本身就是主键，同一个任务重跑得到的名字也一致。
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}_{ev['fingerprint'][:8]}"
     kind = job["kind"]
+    fixed_asset = job.get("fixed_asset")
     receipt: dict[str, Any] = {"fingerprint": ev["fingerprint"], "kind": kind,
                                "report_path": None, "note": "", "pairs": []}
 
@@ -1702,11 +1772,12 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
 
     if kind in ("inbound", "lateral"):
         path = utils.ensure_dir(report_dir / "inbound") / f"{kind}_{ev['src_ip']}_{ev['dst_ip']}_{stamp}.md"
+        fixed_options = {"fixed_device_trace": fixed_asset.trace_device} if fixed_asset is not None else {}
         evidence = analyze_inbound(ev["src_ip"], ev["last_seen"], ev["dst_ip"],
                                    dst_port=ev.get("dst_port"),
                                    src_port=ev.get("src_port"),
                                    report_path=str(path), risk_score=ev.get("risk_score"),
-                                   category=ev.get("category"), kind=kind)
+                                   category=ev.get("category"), kind=kind, **fixed_options)
         receipt.update(kind=kind, report_path=evidence["report_path"],
                        note="校内横向" if kind == "lateral" else "")
         # 标这一对「攻击者→这台资产」，再加上本次被合并的扩散目标。
@@ -1727,6 +1798,7 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     # OUTBOUND
     # 优先用 identity_port：它是聚合时按端口拆出来的真实 NAT 端口。
     # 老数据没有这个字段，退回 any(SrcPort)（可能不准，但比没有强）。
+    fixed_options = {"direct_only": True} if fixed_asset is not None else {}
     ident = utils.resolve_identity(
         ev["src_ip"], ev.get("identity_port") or ev["src_port"],
         parse_ts(ev["last_seen"]) - timedelta(hours=config.WINDOW_HOURS),
@@ -1736,6 +1808,7 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         # 用过，只按端口匹配必然歧义。带上它，只在原本"多个候选"时才用来收敛。
         dest_ip=ev.get("dst_ip") or None,
         force_nat=ev.get("identity_mode") == "nat",
+        **fixed_options,
     )
     username = (ident.get("identity") or {}).get("username")
 
@@ -1864,7 +1937,10 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
 
     # 固定主机（确认不是 NAT 出口）且设备侧已经定位到 MAC/端口：这不是"查不到人"，
     # 而是"查到了机器，而这台机器本来就不登录"。单列一类，别和真正的未归属混在一起。
-    device = _device_section(ev, ident, carrier=carrier)
+    if fixed_asset is None:
+        device = _device_section(ev, ident, carrier=carrier)
+    else:
+        device = _device_section(ev, ident, carrier=carrier, fixed_asset=fixed_asset)
     # 八类清单是"这个地址背后有没有人"的唯一逐地址依据。没走到穷尽那一步时
     # 它不参与改判（前面的档位有更硬的证据），所以这里只是取出来备用。
     prior = utils.ip_prior(ev["src_ip"])
@@ -1978,6 +2054,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
     worker_id = f"w{uuid.uuid4().hex[:6]}"
     jobs = [{"event": ev, "kind": route(ev), "report_dir": str(report_dir)}
             for ev in claim(conn, alert_date, limit, worker_id, categories, only, severities, require_members=True)]
+    fixed_assets = prepare_fixed_assets(jobs, aggregation.load_roles(config.BASE_DIR))
     leftover = conn.execute(
         "SELECT count(*) FROM daily_events WHERE alert_date = ? AND state = 'pending'", (alert_date,)
     ).fetchone()[0]
@@ -2068,10 +2145,18 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
     for name, value in (("processed", len(receipts)), ("pending", left),
                         ("needs_human", handoff), ("timed_out", timed_out)):
         metric(conn, run_id, "dispatch", name, value)
+    fixed_metrics = {
+        "fixed_asset_events": sum("fixed_asset" in job for job in jobs),
+        "fixed_asset_scopes": len(fixed_assets),
+        "fixed_asset_trace_calls": sum(asset.lookups for asset in fixed_assets),
+        "fixed_asset_trace_reuses": sum(asset.reuses for asset in fixed_assets),
+    }
+    for name, value in fixed_metrics.items():
+        metric(conn, run_id, "dispatch", name, value)
     metric(conn, run_id, "dispatch", "elapsed_sec", elapsed)
     summary.update(processed=len(receipts), remaining=left, needs_human=handoff,
                    timed_out=timed_out, elapsed_sec=round(elapsed, 1),
-                   reports=[r.get("report_path") for r in receipts if r.get("report_path")])
+                   reports=[r.get("report_path") for r in receipts if r.get("report_path")], **fixed_metrics)
     conn.close()
     return summary
 

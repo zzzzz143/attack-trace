@@ -1,10 +1,12 @@
 """Offline regressions for the member-level alert queue."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import alert_aggregation as a
@@ -36,7 +38,71 @@ def state(conn,id):
     return tuple(conn.execute("SELECT state,event_count,covered_count FROM daily_events WHERE fingerprint=?",(id,)).fetchone())
 
 
+def fixed_asset_dispatch():
+    beginning, end = DAY+" 08:00:00", DAY+" 12:00:00"
+    roles = {ip: {"stable": [(beginning, end, "fixture")]} for ip in (SRC, DST)}
+    roles[DST]["shared"] = [(DAY+" 11:00:00", end, "conflict fixture")]
+
+    def job(folder, fingerprint, kind, source, target, first="09:00:00", last="09:05:00", mode="stable"):
+        return {"event": {"fingerprint": fingerprint, "alert_date": DAY,
+                           "src_ip": source, "dst_ip": target, "src_port": 51000, "dst_port": 443,
+                           "first_seen": DAY+" "+first, "last_seen": DAY+" "+last,
+                           "tracked": True, "identity_mode": mode, "identity_scope": "stable-test",
+                           "identity_port": 51001 if mode == "nat" else 0},
+                "kind": kind, "report_dir": str(folder)}
+
+    with TemporaryDirectory() as folder:
+        incoming = job(folder, "incoming", "inbound", DST, SRC, mode="unknown")
+        outgoing = job(folder, "outgoing", "outbound", SRC, DST, last="09:20:00")
+        nat = job(folder, "nat", "outbound", SRC, DST, mode="nat")
+        lease = job(folder, "lease", "outbound", SRC, DST, mode="lease")
+        conflict = job(folder, "conflict", "inbound", SRC, DST)
+        outside = job(folder, "outside", "inbound", DST, SRC, first="07:00:00")
+        jobs = [incoming, outgoing, nat, lease, conflict, outside]
+        with (patch.object(mo.utils, "single_host_class", return_value=2),
+              patch.object(mo.utils, "is_guest_nat", return_value=False),
+              patch.object(mo.utils, "ip_verdict", return_value={"shared": False})):
+            assets = mo.prepare_fixed_assets(jobs, roles)
+        assert len(assets) == 1 and incoming["fixed_asset"] is outgoing["fixed_asset"]
+        assert all("fixed_asset" not in item for item in jobs[2:])
+
+        def fake_inbound(_source, _time, _target, *, fixed_device_trace, report_path, **_kwargs):
+            trace = fixed_device_trace(mo.parse_ts(beginning), mo.parse_ts(end))
+            assert trace["mac"] == "00:11:22:33:44:55"
+            trace["note"] = "private report change"
+            return {"report_path": report_path}
+
+        seen = DAY+" 09:01:00"
+        sample = {"mac": "00:11:22:33:44:55", "mac_observed_at": seen, "arp_time": seen}
+        with (patch.object(a, "load_roles", return_value=roles),
+              patch.object(mo.config, "DEVICE_DB", "test"),
+              patch.object(mo.utils, "identity_by_ip", return_value=None) as account,
+              patch.object(mo.utils, "device_trace", return_value=sample.copy()) as device,
+              patch.object(mo.utils, "nat_atoms", side_effect=AssertionError("fixed asset queried NAT")),
+              patch.object(mo, "connect_readonly", side_effect=lambda: mo.connect_state(":memory:")),
+              patch.object(mo, "analyze_inbound", side_effect=fake_inbound),
+              patch.object(mo, "_write_unresolved") as write,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            in_receipt, out_receipt = pool.map(mo.run_job, [incoming, outgoing])
+            assert in_receipt["kind"] == "inbound" and out_receipt["kind"] == "device_only"
+            assert in_receipt["report_path"] != out_receipt["report_path"]
+            assert account.call_args.kwargs["at"] == DAY+" 09:20:00"
+            assert device.call_count == 1 and assets[0].reuses == 1
+            assert write.call_args.kwargs["device"].get("note") is None
+            assets[0].trace_device(mo.parse_ts(DAY+" 10:00:00"), mo.parse_ts(end))
+            assert device.call_count == 2, "a later window reused an out-of-window MAC"
+
+        with patch.object(mo.utils, "resolve_identity", side_effect=RuntimeError("NAT entry reached")) as resolver:
+            try:
+                mo.run_job(nat)
+            except RuntimeError as exc:
+                assert str(exc) == "NAT entry reached"
+            assert resolver.call_args.args[1] == 51001
+            assert resolver.call_args.kwargs == {"at": nat["event"]["last_seen"], "dest_ip": DST, "force_nat": True}
+
+
 def main():
+    fixed_asset_dispatch()
     stable={SRC:{"stable":[[DAY+" 08:00:00",DAY+" 12:00:00","test"]]}}
     first=raw(50000)
     later=raw(50001,"09:00:32")
@@ -104,7 +170,7 @@ def main():
         assert state(conn,owned["fingerprint"])==("pending",1,0)
         assert conn.execute("SELECT count(*) FROM event_alerts").fetchone()[0]==1
         assert conn.execute("SELECT count(*) FROM daily_events").fetchone()[0]==1
-    print("Alert grouping, lease changes, partial evidence, retries and repeated log lines passed.")
+    print("Fixed asset reuse, alert grouping, leases, partial evidence and retries passed.")
 
 
 if __name__=="__main__":

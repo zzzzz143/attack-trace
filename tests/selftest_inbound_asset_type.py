@@ -54,7 +54,7 @@ def main() -> int:
 
     print("\n三、报告里共用出口必须绕开设备库")
     src = (_ROOT / "analyze_inbound.py").read_text(encoding="utf-8")
-    check("device = {} if shared_exit else utils.device_trace" in src,
+    check("if shared_exit:\n        device = {}\n    elif fixed_device_trace is not None:" in src,
           "device_trace 被 shared_exit 门控")
     check("NAT 端口级反查" in src,
           "共用出口有专门小节，说明跳出口、改反查")

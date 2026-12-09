@@ -885,6 +885,8 @@ def device_trace(ip: str, t0: Any, t1: Any) -> dict[str, Any]:
             # rows 按时间倒序：每个字段只取最新那一条，不被旧行覆盖
             if p_name not in slot and p_val:
                 slot[p_name] = p_val
+                if p_name == "mac":
+                    slot["_mac_ts"] = c_ts
         with_mac = [d for d in dev_order if per_dev[d].get("mac")]
         if with_mac:
             # 优先选带明确出接口（interface）的 L3 设备作为逐跳起点
@@ -893,6 +895,7 @@ def device_trace(ip: str, t0: Any, t1: Any) -> dict[str, Any]:
             arp = [[chosen_dev, chosen["mac"]]]
             arp_meta = chosen
             result["arp_time"] = chosen["_ts"]
+            result["mac_observed_at"] = chosen["_mac_ts"]
             result["arp_window"] = f"{wa} ~ {wb}"
             break
     if failed:
@@ -4480,13 +4483,14 @@ def auth_coverage(ip: str, t0: Any, t1: Any) -> bool | None:
 
 def resolve_identity(
     ip: str, port: Any = None, t0: Any = None, t1: Any = None, at: Any = None,
-    dest_ip: str | None = None, force_nat: bool = False,
+    dest_ip: str | None = None, force_nat: bool = False, *, direct_only: bool = False,
 ) -> dict[str, Any]:
     """完整身份定位：先直连命中，失败再反向 NAT 还原 CGNAT 后重查。
 
     Args:
         at: 告警发生的具体时刻。给出时，NAT 候选优先选择「时间区间覆盖该时刻」的映射，
             避免把半小时后才在这条映射上的另一个用户算到告警头上。
+        direct_only: 调度器已用有时段的证据确认固定公网地址，仍按告警时刻核对认证会话。
 
     Returns:
         {
@@ -4565,6 +4569,11 @@ def resolve_identity(
             f"认证库没有账号；只能按 MAC 定位，按 IP 无法指人"
         )
         result["outcome"] = "guest_pool"
+        return result
+
+    if direct_only and not force_nat:
+        result["chain"].append(f"归属证据支持 {ip} 在告警时段固定使用，转入设备侧取证。")
+        result["outcome"] = "fixed_public"
         return result
 
     # ---- NAT 还原：两条证据必须同时成立 ----
