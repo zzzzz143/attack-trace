@@ -41,7 +41,7 @@ def matching_identities(account, alerts, start, stop, *, gateway_account=False):
     # competing mapping can veto a match from the candidate account.
     flow_rows = utils.ch(f"""
         SELECT toString(nat_ip), nat_port, toString(dest_ip), dest_port, protocol,
-               toString(src_ip), start_time, end_time, account
+               toString(src_ip), account, start_time, end_time
         FROM logs_db.iwan_flow
         WHERE start_time BETWEEN '{lo}' AND '{hi}'
           AND (nat_ip,nat_port,dest_ip,dest_port,protocol) IN ({tuples})
@@ -49,7 +49,7 @@ def matching_identities(account, alerts, start, stop, *, gateway_account=False):
         LIMIT {MAX_FLOW_ROWS + 1} FORMAT TSV""", timeout=15)
     nat_rows = utils.ch(f"""
         SELECT toString(nat_address), nat_port, toString(destination_address), destination_port,
-               protocol_number, toString(source_address), timestamp, timestamp, ''
+               protocol_number, toString(source_address), '', timestamp, timestamp
         FROM logs_db.nat_logs
         WHERE timestamp BETWEEN '{lo}' AND '{hi}'
           AND (nat_address,nat_port,destination_address,destination_port,protocol_number) IN ({tuples})
@@ -59,7 +59,7 @@ def matching_identities(account, alerts, start, stop, *, gateway_account=False):
         return {}
 
     by_flow = defaultdict(list)
-    for src, sport, dst, dport, protocol, inner, first, last, user in (*flow_rows, *nat_rows):
+    for src, sport, dst, dport, protocol, inner, user, first, last in (*flow_rows, *nat_rows):
         by_flow[(src, int(sport), dst, int(dport), aggregation.protocol(protocol))].append(
             (inner, aggregation.time_text(first), aggregation.time_text(last), user.strip()))
 

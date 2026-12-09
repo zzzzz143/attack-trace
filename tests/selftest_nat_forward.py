@@ -25,7 +25,7 @@ def main():
 
     def flow(alert, ip=inner, protocol="6"):
         return [alert.src_ip, str(alert.src_port), alert.dst_ip, str(alert.dst_port), protocol,
-                ip, alert.time, alert.time, ""]
+                ip, "", alert.time, alert.time]
 
     lives = [{"ip": inner, "cgnat": True, "start": str(start), "end": str(end)}]
     with (patch.object(forward.utils, "user_ip_lifecycles", return_value=lives),
@@ -38,7 +38,7 @@ def main():
         assert list(proofs) == [matched.key], "only an exact and unambiguous five-tuple should match"
 
     gateway_flow = flow(matched)
-    gateway_flow[-3:] = [DAY + " 09:00:10", DAY + " 09:00:30", account]
+    gateway_flow[-3:] = [account, DAY + " 09:00:10", DAY + " 09:00:30"]
     with (patch.object(forward.utils, "user_ip_lifecycles", return_value=[]),
           patch.object(forward.utils, "identity_by_ip", return_value=None),
           patch.object(forward.utils, "ch", side_effect=[[gateway_flow], []])):
