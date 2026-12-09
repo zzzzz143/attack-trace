@@ -1027,6 +1027,9 @@ analyze_outbound.py   出向分析
 llm_analyzer.py       大模型研判
 trace_tool.py         单点溯源
 progress.py           跑批进度：完成比例 / 速率 / 预计剩余时间 / 最近产出
+web_platform.py       Flask 前端入口，主看板、历史页、调度页及 Super-Agent 页的 HTML/CSS/JS 位于 INDEX_HTML
+ip_classification_view.py  公网 IP 分类页面路由与数据接口
+templates/ip_classification.html  公网 IP 分类页模板
 
 tools/
   ip_type_audit.py       公网 IP 类型判定：把每个地址钉到数据库证据上，产出终版清单
@@ -1047,9 +1050,9 @@ tests/
 
 data/                 成果与输入：终版/八类/全量清单、NAT 反查表、设备清单、NAT 池 TSV
 data/未判定_已观测.txt  清单漏判的地址（已观测但没判出类型），`tools/list_unjudged.py` 重算
-_history/             历次认领复核的审计清单（v1 修复前 / v2 中间态 / v3 最终），只是留档
+_history/             当前实验的样本清单、独立状态库和历史告警回放记录
 behavior_report/      分析的 Markdown 报告 + 同名 .json 证据 + 溯源图 (.png/.mmd)
-state.db              运行状态（SQLite，可随时删除重跑）
+state.db              告警队列、报告结算与运行恢复状态库（SQLite）
 ```
 
 `behavior_inbound.py` / `behavior_outbound.py` / `rebuild_xlsx.py` 已删除：
