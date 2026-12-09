@@ -37,6 +37,14 @@ def main():
         proofs = forward.matching_identities(account, [first, second, matched, third], start, end)
         assert list(proofs) == [matched.key], "only an exact and unambiguous five-tuple should match"
 
+    gateway_flow = flow(matched)
+    gateway_flow[-3:] = [DAY + " 09:00:10", DAY + " 09:00:30", account]
+    with (patch.object(forward.utils, "user_ip_lifecycles", return_value=[]),
+          patch.object(forward.utils, "identity_by_ip", return_value=None),
+          patch.object(forward.utils, "ch", side_effect=[[gateway_flow], []])):
+        gateway = forward.matching_identities(account, [matched], start, end, gateway_account=True)
+        assert gateway[matched.key][2] == {"username": account, "source": "iwan_flow"}
+
     shared = {first.src_ip: {"shared": [(str(start), str(end), "fixture")]}}
     events = groups([first, second, matched], shared)
     with TemporaryDirectory() as directory:

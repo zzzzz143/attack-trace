@@ -192,8 +192,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
            WHERE state = 'pending' AND (analysis_kind IS NOT NULL OR is_processed != 0)"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pending ON daily_events (alert_date, state, risk_score DESC)")
-    conn.execute("""CREATE INDEX IF NOT EXISTS idx_outbound_nat_time ON daily_events (alert_date, last_seen)
-                    WHERE direction='OUTBOUND' AND identity_mode='nat'""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_outbound_attribution_time ON daily_events (alert_date, last_seen)
+                    WHERE direction='OUTBOUND' AND identity_mode IN ('nat','unknown')""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lease ON daily_events (state, lease_until)")
     conn.commit()
 
@@ -879,7 +879,7 @@ def settle_forward(conn, event, receipt, forward):
         changed = aggregation.add_report(
             conn, path, reported, event_date=event["alert_date"],
             allowed=lambda row: row["state"] == PENDING and row["direction"] == "OUTBOUND"
-            and row["identity_mode"] == "nat" and forward.can_cover(row["alert_key"], account, event),
+            and row["identity_mode"] in ("nat", "unknown") and forward.can_cover(row["alert_key"], account, event),
         )
         _refresh_related(conn, changed, path, fmt(datetime.now()))
     covered = sum(changed.values())
@@ -1827,7 +1827,7 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     # 优先用 identity_port：它是聚合时按端口拆出来的真实 NAT 端口。
     # 老数据没有这个字段，退回 any(SrcPort)（可能不准，但比没有强）。
     fixed_options = {"direct_only": True} if fixed_asset is not None else {}
-    forward = job.get("forward_nat") if ev.get("identity_mode") == "nat" else None
+    forward = job.get("forward_nat")
     ident = (forward.identity_for(ev) if forward is not None else None) or utils.resolve_identity(
         ev["src_ip"], ev.get("identity_port") or ev["src_port"],
         parse_ts(ev["last_seen"]) - timedelta(hours=config.WINDOW_HOURS),
@@ -1851,7 +1851,7 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     if username:
         if (forward is not None and ident.get("outcome") == "attributed" and not ident.get("time_uncertain")
                 and not ident.get("direct") and ident.get("cgnat_ip")):
-            forward.offer(username, ev)
+            forward.offer(username, ev, gateway_account=ident.get("iwan_account") == username)
             receipt["forward_account"] = username
         memo = account_memo_get(username, ev["alert_date"])
         if not ev.get("tracked") and memo and memo.get("report_path") and not memo.get("whole_ip"):
@@ -2109,7 +2109,8 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
     if jobs:
         budget = max(config.TASK_TIMEOUT, int(len(jobs) / max(concurrency, 1) * config.TASK_TIMEOUT))
         for job in jobs:
-            if config.NAT_FORWARD_ENABLED and job["kind"] == "outbound" and job["event"]["identity_mode"] == "nat":
+            if (config.NAT_FORWARD_ENABLED and job["kind"] == "outbound"
+                    and job["event"]["identity_mode"] in ("nat", "unknown")):
                 job["forward_nat"] = forward
         with forward, futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             future_map = {pool.submit(run_job, job): job for job in jobs}

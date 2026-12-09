@@ -17,7 +17,7 @@ MAX_CANDIDATES = 128
 MAX_FLOW_ROWS = 4000
 
 
-def matching_identities(account, alerts, start, stop):
+def matching_identities(account, alerts, start, stop, *, gateway_account=False):
     """Return exact alert keys with supported account and NAT evidence."""
     alerts = [a for a in alerts if a.protocol in {"TCP", "UDP"} and a.src_port and a.dst_port]
     if not alerts:
@@ -26,7 +26,9 @@ def matching_identities(account, alerts, start, stop):
     for session in utils.user_ip_lifecycles(account, start, stop):
         if session.get("cgnat") and session.get("start") and session.get("end"):
             sessions[session["ip"]].append((str(session["start"]), str(session["end"])))
-    alerts = [a for a in alerts if any(lo <= a.time <= hi for spans in sessions.values() for lo, hi in spans)]
+    if not gateway_account:
+        windows = [period for spans in sessions.values() for period in spans]
+        alerts = [a for a in alerts if any(lo <= a.time <= hi for lo, hi in windows)]
     if not alerts:
         return {}
 
@@ -71,13 +73,21 @@ def matching_identities(account, alerts, start, stop):
         if len(inners) != 1 or any(row[3] and row[3] != account for row in near):
             continue
         inner = next(iter(inners))
-        if not any(row[1] == alert.time for row in near):
+        active = [row for row in near if row[1] <= alert.time <= row[2]]
+        if not active:
             continue
-        if not any(lo <= alert.time <= hi for lo, hi in sessions[inner]):
+        session_covers = any(lo <= alert.time <= hi for lo, hi in sessions[inner])
+        gateway_covers = gateway_account and any(row[3] == account for row in active)
+        if not session_covers and not gateway_covers:
             continue
         identity = utils.identity_by_ip(inner, start, stop, at=at) or {}
-        if identity.get("username") != account or identity.get("ambiguous_accounts"):
+        username = identity.get("username")
+        if identity.get("ambiguous_accounts") or (username and username != account):
             continue
+        if not (session_covers and username == account):
+            if not gateway_covers:
+                continue
+            identity = {"username": account, "source": "iwan_flow"}
         mac = identity.get("mac")
         if mac:
             wireless = utils.wlan_crosscheck(inner, mac, at)
@@ -114,7 +124,7 @@ class ForwardNatSearch:
         if self._pool is not None:
             self._pool.shutdown()
 
-    def offer(self, account, event):
+    def offer(self, account, event, *, gateway_account=False):
         if self._pool is None:
             return
         moment = utils.parse_ts(event["last_seen"])
@@ -124,17 +134,18 @@ class ForwardNatSearch:
             if scope in self._offered or not self._slots.acquire(blocking=False):
                 return
             self._offered.add(scope)
-            task = self._pool.submit(self._search, account, event["alert_date"], start, event.get("anchor_alert_key"))
+            task = self._pool.submit(self._search, account, event["alert_date"], start,
+                                     event.get("anchor_alert_key"), gateway_account)
         task.add_done_callback(lambda _: self._slots.release())
 
-    def _search(self, account, day, start, anchor):
+    def _search(self, account, day, start, anchor, gateway_account):
         stop = start + timedelta(minutes=SLICE_MINUTES)
         try:
             conn = sqlite3.connect(self._database, uri=True, timeout=3)
             try:
                 rows = conn.execute("""
                     SELECT a.raw_json FROM daily_events e JOIN event_alerts a ON a.event_id=e.fingerprint
-                    WHERE e.alert_date=? AND e.direction='OUTBOUND' AND e.identity_mode='nat'
+                    WHERE e.alert_date=? AND e.direction='OUTBOUND' AND e.identity_mode IN ('nat','unknown')
                       AND e.last_seen>=? AND e.last_seen<? AND a.covered<a.hits
                       AND (e.worker=? AND e.state='running' OR ?=0 AND e.state='pending')
                     ORDER BY e.risk_score DESC, a.alert_key LIMIT ?
@@ -144,7 +155,7 @@ class ForwardNatSearch:
                 conn.close()
             alerts = [aggregation.Alert(*json.loads(raw)) for raw, in rows]
             alerts = [a for a in alerts if a.key != anchor and utils.fmt(start) <= a.time < utils.fmt(stop)]
-            proofs = matching_identities(account, alerts, start, stop)
+            proofs = matching_identities(account, alerts, start, stop, gateway_account=gateway_account)
         except (ValueError, TypeError, sqlite3.Error, utils.CHError, utils.DBError):
             with self._lock:
                 self.failures += 1
@@ -167,7 +178,9 @@ class ForwardNatSearch:
                 return None
             alert, inner, identity = proof
             self.reuses += 1
+        gateway_account = identity["username"] if identity.get("source") == "iwan_flow" else None
         return {"identity": dict(identity), "cgnat_ip": inner, "direct": False, "outcome": "attributed",
+                "iwan_account": gateway_account,
                 "nat_offset_sec": 0, "chain": [
                     f"账号会话与 NAT 五元组正向核验：{identity['username']} → {inner} → "
                     f"{alert.src_ip}:{alert.src_port}，告警时刻 {alert.time}。"
