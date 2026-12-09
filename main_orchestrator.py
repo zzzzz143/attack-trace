@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+from contextlib import contextmanager
 from contextvars import copy_context
 import hashlib
 import json
@@ -29,7 +30,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,7 @@ from typing import Any, Iterable
 import config
 import alert_aggregation as aggregation
 import evidence_snapshot
+import report_supplements
 import graph
 from nat_forward import ForwardNatSearch
 import utils
@@ -541,7 +543,9 @@ def claim(conn: sqlite3.Connection, alert_date: str, limit: int, worker_id: str,
     sev_case = " ".join(
         f"WHEN '{sev}' THEN {w}" for sev, w in config.SEVERITY_SORT_WEIGHT.items()
     )
-    where = "alert_date = ? AND state = 'pending'"
+    where = """alert_date = ? AND state = 'pending' AND NOT EXISTS (
+        SELECT 1 FROM alert_report_supplements s WHERE s.event_id=daily_events.fingerprint
+        AND s.status='waiting')"""
     if require_members:
         where += " AND tracked = 1 AND covered_count < event_count"
     params: list[Any] = [alert_date]
@@ -562,7 +566,8 @@ def claim(conn: sqlite3.Connection, alert_date: str, limit: int, worker_id: str,
     if reserve:
         conn.execute("BEGIN IMMEDIATE")
     rows = conn.execute(
-        f"""SELECT * FROM daily_events
+        f"""SELECT *, EXISTS(SELECT 1 FROM alert_report_supplements s
+                   WHERE s.event_id=daily_events.fingerprint) AS supplement_released FROM daily_events
            WHERE {where}
            ORDER BY CASE WHEN upper(coalesce(direction, '')) = 'EXTERNAL' THEN -5000 ELSE 0 END
                     + CASE upper(coalesce(severity, '')) {sev_case} ELSE 0 END
@@ -883,7 +888,7 @@ def settle_forward(conn, event, receipt, forward):
         conn.execute("BEGIN IMMEDIATE")
         changed = aggregation.add_report(
             conn, path, reported, event_date=event["alert_date"],
-            allowed=lambda row: row["state"] == PENDING and row["direction"] == "OUTBOUND"
+            allowed=lambda row: row["state"] == PENDING and not row["supplement_waiting"] and row["direction"] == "OUTBOUND"
             and row["identity_mode"] in ("nat", "unknown") and forward.can_cover(row["alert_key"], account, event),
         )
         _refresh_related(conn, changed, path, fmt(datetime.now()))
@@ -911,10 +916,17 @@ def settle(conn: sqlite3.Connection, ev: dict[str, Any], res: dict[str, Any]) ->
             conn.commit()
             return 0
 
+        if res.get("kind") == "deferred":
+            report_supplements.register(conn, ev, res["account"], current["worker"])
+            conn.execute("""UPDATE daily_events SET state='pending',worker=NULL,lease_until=NULL,
+                note='已登记，等待同账号报告的核验凭证',attempts=max(0,attempts-1) WHERE fingerprint=?""", (fp,))
+            conn.commit()
+            return 0
+
         def allowed(row):
             if row["event_id"]==fp:
                 return True
-            if row["state"]!=PENDING:
+            if row["state"]!=PENDING or row["supplement_waiting"]:
                 return False
             if res.get("kind") in ("inbound","lateral"):
                 return (row["src_ip"],row["dst_ip"]) in {tuple(p) for p in res.get("pairs",())}
@@ -1419,6 +1431,7 @@ def _write_unresolved(
             "device_inner_unique": bool((device or {}).get("inner_unique")),
             "device_inner_tried": (device or {}).get("inner_tried") or [],
             "raw_alerts": raw,
+            "coverage_receipts": {},
             "device_mac_owners": (utils.identity_by_mac(device["mac"])[:5]
                                   if (device or {}).get("mac") else []),
         },
@@ -1461,6 +1474,17 @@ MERGED_TABLE_HEAD = (
 def _build_lock(account: str, alert_date: str) -> threading.Lock:
     with _MEMO_LOCK:
         return _BUILD_LOCKS.setdefault((account, alert_date), threading.Lock())
+
+
+@contextmanager
+def _account_report_slot(account, alert_date, *, defer):
+    lock = _build_lock(account, alert_date)
+    acquired = lock.acquire(blocking=not defer)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
 
 
 def _merge_into_account(ev: dict[str, Any], account: str, memo: dict[str, Any],
@@ -1862,9 +1886,13 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         if not ev.get("tracked") and memo and memo.get("report_path") and not memo.get("whole_ip"):
             return _merge_into_account(ev, username, memo, receipt, ident.get("cgnat_ip"))
 
-        # 同一个账号可能被几条 worker 同时认领（端口不同就是不同任务）。抢到锁的人跑
-        # 全流程，其余人等它登记完再并进去——不抢锁的话，6 个线程会同时各出一份报告。
-        with _build_lock(username, ev["alert_date"]):
+        can_defer = (ev.get("tracked") and not ev.get("supplement_released")
+                     and ident.get("outcome") == "attributed" and not ident.get("time_uncertain")
+                     and not (ident.get("identity") or {}).get("ambiguous_accounts"))
+        with _account_report_slot(username, ev["alert_date"], defer=can_defer) as acquired:
+            if not acquired:
+                receipt.update(kind="deferred", account=username, note="已登记批后补充")
+                return receipt
             memo = account_memo_get(username, ev["alert_date"])
             if not ev.get("tracked") and memo and memo.get("report_path") and not memo.get("whole_ip"):
                 return _merge_into_account(ev, username, memo, receipt, ident.get("cgnat_ip"))
@@ -2095,6 +2123,8 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
         utils.log(f"[*] 已出过报告的账号 {resumed} 个：当日后续告警只做轻量归属，不重跑全流程")
 
     worker_id = f"w{uuid.uuid4().hex[:6]}"
+    supplement_scope = {"only": only, "categories": categories, "severities": severities}
+    supplement_metrics = Counter(report_supplements.flush(conn, alert_date, fmt(datetime.now()), **supplement_scope))
     snapshot_metrics = {}
     if snapshot_path:
         try:
@@ -2147,6 +2177,9 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
                     receipts.append(receipt)
                     marked = settle(conn, ev, receipt)
                     if marked < 0:
+                        continue
+                    if receipt["kind"] == "deferred":
+                        supplement_metrics["supplements_registered"] += 1
                         continue
                     if receipt.get("forward_account") and receipt.get("report_path"):
                         forward_reports.append((ev, receipt))
@@ -2208,6 +2241,16 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
             settle_forward(conn, event, receipt, forward)
         if snapshot is not None:
             snapshot_metrics.update(snapshot.metrics)
+    supplement_metrics.update(report_supplements.flush(
+        conn, alert_date, fmt(datetime.now()), worker_id=worker_id,
+        reports=((r.get("account"), r.get("report_path")) for r in receipts if r.get("kind") == "outbound"),
+        **supplement_scope,
+    ))
+    if any(supplement_metrics.values()):
+        utils.log(f"[*] 批后补充：登记 {supplement_metrics['supplements_registered']} 组，"
+                  f"核验结算 {supplement_metrics['supplements_covered_alerts']} 次，"
+                  f"追加 {supplement_metrics['supplements_appended']} 组，"
+                  f"交回独立取证 {supplement_metrics['supplements_released']} 组")
 
     elapsed = time.time() - started
     left = conn.execute(
@@ -2228,6 +2271,7 @@ def run(alert_date: str | None = None, limit: int | None = None, dry_run: bool =
     c_stats = utils.cache_stats()
     fixed_metrics.update(forward.metrics())
     fixed_metrics.update(snapshot_metrics)
+    fixed_metrics.update(supplement_metrics)
     fixed_metrics.update(
         memo_hits=c_stats["hits"],
         memo_misses=c_stats["misses"],

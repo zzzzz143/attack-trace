@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -58,6 +59,16 @@ CREATE TABLE IF NOT EXISTS alert_report_coverage (
     evidence_hits INTEGER NOT NULL,
     PRIMARY KEY(alert_key, report_path)
 );
+CREATE TABLE IF NOT EXISTS alert_report_supplements (
+    event_id TEXT PRIMARY KEY,
+    alert_date TEXT NOT NULL,
+    account TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    report_path TEXT,
+    credited INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_report_supplements_status ON alert_report_supplements (status,alert_date);
 CREATE TABLE IF NOT EXISTS legacy_event_archive (
     fingerprint TEXT PRIMARY KEY,
     original_json TEXT NOT NULL,
@@ -107,25 +118,49 @@ def raw_dictionary(alert):
     return dict(zip(FIELDS, alert[:10]))
 
 
-def reported_alerts(report_path) -> Counter:
-    """只读报告附带的原始明细。合并摘要和声明窗口不等价于原始命中。"""
+def count_alert_rows(rows) -> Counter:
+    """Prove occurrences by the same canonical fields used by the alert queue."""
+    hits = Counter()
+    for raw in rows:
+        try:
+            hits[digest(canonical([raw[key] for key in FIELDS]))] += 1
+        except (KeyError, ValueError, TypeError):
+            continue
+    return hits
+
+
+def report_evidence(report_path):
     if not report_path or not Path(report_path).is_file():
-        return Counter()
+        return {}
     try:
         data = json.loads(Path(f"{report_path}.json").read_text(encoding="utf-8"))
     except (ValueError, OSError):
-        return Counter()
-    if not isinstance(data, dict) or not isinstance(data.get("raw_alerts"), list):
-        return Counter()
-    hits = Counter()
-    for raw in data.get("raw_alerts") or []:
-        try:
-            if not all(key in raw for key in FIELDS):
-                continue
-            hits[digest(canonical([raw[key] for key in FIELDS]))] += 1
-        except (ValueError, TypeError):
-            continue
-    return hits
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def verified_counts(evidence) -> Counter:
+    """Read explicit receipts. Older account reports saved the vetted rows separately."""
+    if "coverage_receipts" in evidence:
+        receipts = evidence["coverage_receipts"]
+        if not isinstance(receipts, dict):
+            return Counter()
+        return Counter({key: hits for key, hits in receipts.items()
+                        if isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key)
+                        and type(hits) is int and hits > 0})
+    rows = evidence.get("alerts_detail")
+    return count_alert_rows(rows) if evidence.get("kind") == "outbound" and isinstance(rows, list) else Counter()
+
+
+def reported_alerts(report_path) -> Counter:
+    """Settle against explicit receipts; retain support for pre-upgrade reports."""
+    evidence = report_evidence(report_path)
+    counts = verified_counts(evidence)
+    if "coverage_receipts" in evidence:
+        return counts
+    raw = evidence.get("raw_alerts")
+    # Both arrays can describe the same occurrences. Preserve the highest proof count.
+    return counts | count_alert_rows(raw) if isinstance(raw, list) else counts
 
 
 def windows(first, last, minutes):
@@ -365,7 +400,9 @@ def add_report(conn, report_path, evidence, *, allowed, event_date=None):
     changed=Counter()
     for raw_id, number in evidence.items():
         row=conn.execute("""SELECT a.event_id,a.hits,a.covered,e.alert_date,e.state,e.identity_mode,
-                   e.identity_scope,e.src_ip,e.dst_ip,a.alert_key,e.direction
+                   e.identity_scope,e.src_ip,e.dst_ip,a.alert_key,e.direction,
+                   EXISTS(SELECT 1 FROM alert_report_supplements s WHERE s.event_id=e.fingerprint
+                          AND s.status='waiting') AS supplement_waiting
             FROM event_alerts AS a JOIN daily_events AS e ON e.fingerprint=a.event_id
             WHERE a.alert_key=?""",(raw_id,)).fetchone()
         if not row or (event_date and row[3]!=event_date) or not allowed(row):

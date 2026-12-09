@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import alert_aggregation as aggregation
 import graph
 import utils
 from utils import Md, ch_soft, fmt, parse_ts
@@ -421,7 +422,7 @@ def analyze_outbound(
             if src in direct_ips:
                 ok = any(dip == src and s_ <= ts <= e_ for dip, s_, e_ in direct_windows)
             else:
-                ok = utils.alert_in_window(ts, src, sport, dst, dport, idx)
+                ok = utils.alert_in_window(ts, src, sport, dst, dport, idx, protocol=proto)
             if not ok:
                 dropped += 1
                 continue
@@ -838,6 +839,7 @@ def analyze_outbound(
         "query_errors": errors,
     }
     evidence["raw_alerts"] = evidence_raw
+    evidence["coverage_receipts"] = dict(aggregation.count_alert_rows(kept_rows))
     evidence["direct_ips"] = direct_ips
     evidence["alerts_detail"] = kept_rows[:2000]
     evidence["alerts_detail_truncated"] = len(kept_rows) > 2000

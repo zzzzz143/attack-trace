@@ -26,7 +26,7 @@ import time
 import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 import pymysql
 import requests
@@ -4289,6 +4289,14 @@ def devices_for_ips(ips, t0, t1, username=None):
         out.setdefault(ip, []).append((mac, ap, str(row[3]), str(row[4])))
     return out
 
+class NatLogPoint(NamedTuple):
+    time: str
+    destination: str
+    destination_port: int
+    late_tolerance: int
+    protocol: int | None
+
+
 def nat_intervals(cgnat_ips, t0, t1, windows=None):
     """该账号在窗口内的 NAT 映射区间，按 (出口, 端口) 建索引。
 
@@ -4318,7 +4326,7 @@ def nat_intervals(cgnat_ips, t0, t1, windows=None):
     rows = ch_soft(
         f"""
         SELECT toString(nat_ip), nat_port, toString(dest_ip), dest_port,
-               toString(start_time), toString(end_time), toString(src_ip)
+               toString(start_time), toString(end_time), toString(src_ip), protocol
         FROM logs_db.iwan_flow
         WHERE src_ip IN ({ip_list})
           AND start_time BETWEEN '{t0s}' AND '{t1s}'
@@ -4327,14 +4335,15 @@ def nat_intervals(cgnat_ips, t0, t1, windows=None):
         FORMAT TSV
         """
     )
-    idx: dict[tuple[str, int], list[tuple[str, str, str, int]]] = {}
+    idx: dict[tuple[str, int], list[tuple[str, str, str, int, str, int | None] | NatLogPoint]] = {}
     for r in rows:
         if len(r) < 6:
             continue
         try:
             if len(r) >= 7 and not _in_own(r[6], r[4]):
                 continue
-            idx.setdefault((r[0], int(r[1])), []).append((r[4], r[5], r[2], int(r[3])))
+            protocol = int(r[7]) if len(r) >= 8 else None
+            idx.setdefault((r[0], int(r[1])), []).append((r[4], r[5], r[2], int(r[3]), "", protocol))
         except ValueError:
             continue
 
@@ -4342,7 +4351,7 @@ def nat_intervals(cgnat_ips, t0, t1, windows=None):
     nat_rows = ch_soft(
         f"""
         SELECT toString(nat_address), nat_port, toString(destination_address),
-               destination_port, toString(timestamp), toString(source_address)
+               destination_port, toString(timestamp), toString(source_address), protocol_number
         FROM logs_db.nat_logs
         WHERE source_address IN ({ip_list})
           AND timestamp BETWEEN '{t0s}' AND '{t1s}'
@@ -4358,10 +4367,8 @@ def nat_intervals(cgnat_ips, t0, t1, windows=None):
         try:
             if not _in_own(r[5], r[4]):
                 continue
-            dt = parse_ts(r[4])
-            s0 = fmt(dt - timedelta(seconds=5))
-            s1 = fmt(dt + timedelta(seconds=tol))
-            idx.setdefault((r[0], int(r[1])), []).append((s0, s1, r[2], int(r[3])))
+            protocol = int(r[6]) if len(r) >= 7 else None
+            idx.setdefault((r[0], int(r[1])), []).append(NatLogPoint(r[4], r[2], int(r[3]), tol, protocol))
         except ValueError:
             continue
     return idx
@@ -4728,12 +4735,25 @@ def claim_spans(lives: Any, exits: dict[str, set[int]],
     return idx
 
 
-def alert_in_window(ts, src_ip, src_port, dst_ip, dst_port, idx, slack=5):
+def alert_in_window(ts, src_ip, src_port, dst_ip, dst_port, idx, slack=5, *, protocol=None):
     """这条告警发生的时刻，对应端口是否正在为这个账号工作。"""
-    return alert_inner_ip(ts, src_ip, src_port, dst_ip, dst_port, idx, slack) is not None
+    return alert_inner_ip(ts, src_ip, src_port, dst_ip, dst_port, idx, slack, protocol=protocol) is not None
 
 
-def alert_inner_ip(ts, src_ip, src_port, dst_ip, dst_port, idx, slack=5):
+@functools.lru_cache(maxsize=8192)
+def _alert_nat_bounds(ts: str, slack: int):
+    at = datetime.strptime(ts, TIME_FMT)
+    return at - timedelta(seconds=slack), at + timedelta(seconds=slack)
+
+
+@functools.lru_cache(maxsize=8192)
+def _nat_log_bounds(ts: str, slack: int, late_tolerance: int):
+    lo, hi = _alert_nat_bounds(ts, slack)
+    # [log - 5, log + tolerance] overlaps [lo, hi] iff log is in this range.
+    return fmt(lo - timedelta(seconds=late_tolerance)), fmt(hi + timedelta(seconds=5))
+
+
+def alert_inner_ip(ts, src_ip, src_port, dst_ip, dst_port, idx, slack=5, *, protocol=None):
     """同 `alert_in_window`，但返回命中的内网地址（没命中返回 None）。
 
     认领时要用这个内网地址再查一次"这一刻它是谁的"：内网地址会在账号之间
@@ -4744,15 +4764,27 @@ def alert_inner_ip(ts, src_ip, src_port, dst_ip, dst_port, idx, slack=5):
     if not spans:
         return None
     try:
-        from datetime import datetime as _dt, timedelta as _td
-        t = _dt.strptime(str(ts), "%Y-%m-%d %H:%M:%S")
-        lo = (t - _td(seconds=slack)).strftime("%Y-%m-%d %H:%M:%S")
-        hi = (t + _td(seconds=slack)).strftime("%Y-%m-%d %H:%M:%S")
+        normalized = str(ts)
+        lo, hi = map(fmt, _alert_nat_bounds(normalized, slack))
+        port = int(dst_port)
     except (ValueError, TypeError):
         return None
+    proto = str(protocol or "").strip().upper()
+    number = int(proto) if proto.isdecimal() else {"TCP": 6, "UDP": 17, "ICMP": 1, "ICMPV6": 58}.get(proto)
+    if protocol is not None and number is None:
+        return None
     for span in spans:
+        if isinstance(span, NatLogPoint):
+            if (span.destination == str(dst_ip) and span.destination_port == port
+                    and (number is None or span.protocol == number)):
+                point_lo, point_hi = _nat_log_bounds(normalized, slack, span.late_tolerance)
+                if point_lo <= span.time <= point_hi:
+                    return ""
+            continue
+        if number is not None and (len(span) < 6 or span[5] != number):
+            continue
         start, end, d_ip, d_port = span[0], span[1], span[2], span[3]
-        if start <= hi and end >= lo and str(d_ip) == str(dst_ip) and int(d_port) == int(dst_port):
+        if start <= hi and end >= lo and str(d_ip) == str(dst_ip) and int(d_port) == port:
             return str(span[4]) if len(span) > 4 else ""
     return None
 

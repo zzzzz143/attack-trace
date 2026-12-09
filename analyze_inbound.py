@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import alert_aggregation as aggregation
 import config
 import graph
 import utils
@@ -1111,6 +1112,9 @@ def analyze_inbound(
         "query_errors": errors,
     }
     evidence["raw_alerts"] = evidence_raw
+    evidence["coverage_receipts"] = dict(aggregation.count_alert_rows(
+        row for row in evidence_raw if row["src_ip"] == attacker_ip and row["dst_ip"] == victim_ip
+    ))
     utils.save_evidence(report_path, evidence)
     return evidence
 
