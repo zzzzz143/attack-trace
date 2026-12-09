@@ -1,0 +1,42 @@
+# Local configuration and application sessions
+.env
+.env.*
+!.env.example
+.credentials.yaml
+.dsh_home/
+.edge-profile/
+.vscode/
+/.huashu-design/
+
+# Python bytecode and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.log
+
+# Campus data, operational reports, and private local exports
+/data/
+/behavior_report/
+/trace_report/
+/_history/
+/_exp_iwan/
+/console/
+/design-demos/
+/_trace_results.jsonl
+/_trace_sample.json
+/_ui_events.json
+/_ui_facts.json
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# OS metadata
+.DS_Store
+Thumbs.db

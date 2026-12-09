@@ -1,0 +1,140 @@
+# DeepSeek Harness Web Overlay Patch for Zero-Prior Network Attack Provenance & Auto-Discovery
+# Layer order: dsh-base -> dsh-web-app -> this overlay (--patch)
+# Keeps upstream D:\MoveToD\Desktop\dsh-desktop\deepseek-harness 100% unmodified.
+
+# 1. Disable DSH internal self-development prompt injection ("修改 DeepSeek Harness 实现 / Web GUI 界面代码")
+- id: harness-dev-context
+  disabled: true
+
+# 2. Switch default Web Agent Preset from coding agent (`standard`) to Zero-Prior SOC Agent (`soc`)
+- id: agent-preset-registry
+  config:
+    default: soc
+
+# 3. Enable full-text session search in isolated DSH_HOME
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('soc-sessions.sqlite')
+    openAt: first-search
+
+# 4. Register dedicated `preset-soc` + mount Zero-Prior `cgnat_soc` MCP Server + Epistemic Guard
+- insert:
+    - id: preset-soc
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: soc
+        name: '攻击溯源与零先验环境探索'
+        description: '面向陌生网络环境的零先验数据源盲探、多层 NAT 归因与攻击链还原智能体'
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                你是基于 {{model}} 驱动的「网络攻击溯源与零先验环境自适应智能体（Autonomous Network Provenance Agent）」。
+                你的核心职责是安全事件溯源、攻击链研判与陌生网络数据源自由探索（而非通用软件编码智能体）：
+                1)【零先验自由探索】：进入未知或新网络环境时，你绝不预设服务器数量、数据库引擎类型、固定表名或网段划分。你会主动调用 `mcp__cgnat_soc__discover_raw_endpoints` 检查可达端点（若无则询问用户提供数据库连接并调用 `register_datasource`），随后自由组合 `list_databases_and_tables`、`inspect_table_schema`、`run_readonly_sql_probe` 抽样推断字段语义、检测停更表、计算并发地址复用熵，边探索边与用户对话求证，最终生成 `data/environment_profile.json`；
+                2)【多层 NAT 零幻觉溯源（Fail-Closed）】：追查具体攻击事件时，严格区分多租户共享 NAT 出口与单机资产，严禁对共享出口追查交换机物理端口或按公网 IP 跨用户串联攻击链；任何写入结论的实名账号或终端 MAC 必须严格来自本次工具回执，证据不足时如实报告缺口，绝不猜测。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent-list-agents
+                name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelectionSettings: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+
+    - id: cgnat-epistemic-guard
+      name: './plugins/dsh-cgnat-epistemic-guard.mjs'
+
+    - id: mcp-cgnat-soc
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: cgnat_soc
+        transport: stdio
+        command: python
+        args:
+          - '-u'
+          - !!js "process.env.CGNAT_SOC_ROOT ? `${process.env.CGNAT_SOC_ROOT}/mcp_server.py` : 'mcp_server.py'"
+        cwd: !!js "process.env.CGNAT_SOC_ROOT || process.cwd()"
+        toolCallTimeoutMs: 90000
+        failOnStartupError: false
+        reconnect:
+          enabled: true
+          initialDelayMs: 500
+          maxDelayMs: 15000
+          maxAttempts: 8

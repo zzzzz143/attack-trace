@@ -1,0 +1,37 @@
+{
+  "events": 23901,
+  "tactic_mapped": 5918,
+  "technique_mapped": 5875,
+  "signature_classes": {
+    "brute": 1690,
+    "dev_heuristic": 2385,
+    "exploit_rce": 302,
+    "miner": 99,
+    "other": 4169,
+    "rat_c2": 43,
+    "recon": 2916,
+    "sqli_web": 856,
+    "tunnel_misuse": 11429,
+    "webshell": 12
+  },
+  "report_tiers": {
+    "P0": 5,
+    "P1": 47,
+    "P2": 24,
+    "P3": 981
+  },
+  "reports": 1057,
+  "chains": 7,
+  "by_archetype": {
+    "compromised_pivot": 6,
+    "inbound_implant_attempt": 1
+  },
+  "api_checks": {
+    "/": 200,
+    "/api/overview": 200,
+    "/api/reports?tier=P0": 200,
+    "/api/reports?tactic=TA0007": 200,
+    "/api/chains": 200,
+    "/api/chains?tactic=TA0007": 200
+  }
+}

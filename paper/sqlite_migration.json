@@ -1,0 +1,12 @@
+{
+  "reachable_sqlite_sources": 1,
+  "tables": 1,
+  "columns": 10,
+  "rows_read": 5,
+  "mapping_reloaded": true,
+  "chains": 1,
+  "unmapped_alerts": 1,
+  "reversed_sequence_chains": 0,
+  "external_connections": 0,
+  "source_bytes_unchanged": true
+}

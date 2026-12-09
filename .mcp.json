@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "cgnat_soc": {
+      "command": "python",
+      "args": [
+        "-u",
+        "mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

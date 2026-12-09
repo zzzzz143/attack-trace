@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>公网 IP 分类 · 网络安全态势</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+<script>
+try { if (localStorage.getItem('agy_soc_theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch {}
+</script>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f6fc; --surface: #fff; --soft: #f0f3fe; --line: #e0e5ef;
+    --text: #172139; --muted: #556580; --blue: #3b51c9; --hero: #18254e;
+    --confirmed: #0c7656; --partial: #89560a; --conflict: #b62841; --neutral: #586480;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #101526; --surface: #182035; --soft: #222d48; --line: #35415b;
+    --text: #e8edff; --muted: #aab7d2; --blue: #a8b7ff; --hero: #202d54;
+    --confirmed: #71e4bb; --partial: #ffd18a; --conflict: #ff9ead; --neutral: #bac6dd;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 system-ui, "Microsoft YaHei UI", sans-serif; }
+  a { color: var(--blue); }
+  button, input, select { font: inherit; }
+  button, summary { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .5; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  header { background: var(--surface); border-bottom: 1px solid var(--line); }
+  nav, main { max-width: 1280px; margin: auto; padding-inline: clamp(16px, 4vw, 44px); }
+  nav { min-height: 65px; display: flex; align-items: center; gap: clamp(16px, 4vw, 40px); }
+  nav a { text-decoration: none; font-weight: 650; }
+  nav a[aria-current] { padding: 7px 12px; border-radius: 8px; background: var(--soft); }
+  main { padding-block: 28px 48px; }
+  .hero { display: flex; justify-content: space-between; gap: 24px; align-items: center; padding: clamp(22px, 4vw, 40px); color: #f4f6ff; border-radius: 16px; background: var(--hero); }
+  h1 { font-size: clamp(26px, 4vw, 42px); line-height: 1.2; margin: 0 0 8px; letter-spacing: -.035em; }
+  h2 { font-size: 21px; margin: 0; }
+  p { margin: 0; }
+  .hero p, .hero small { color: #c4d0f4; }
+  .hero-count { min-width: 125px; padding-left: 24px; border-left: 1px solid #52618f; }
+  .hero-count strong { font-size: clamp(25px, 4vw, 37px); display: block; font-variant-numeric: tabular-nums; }
+  .totals, .categories { display: grid; gap: 12px; margin: 14px 0; }
+  .totals { grid-template-columns: repeat(auto-fit, minmax(138px, 1fr)); }
+  .categories { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 22px; }
+  .chip, .category, .table-panel, .coverage { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+  .chip, .category { color: var(--text); text-align: left; padding: 13px 15px; }
+  .chip:hover, .category:hover, button[aria-pressed="true"] { border-color: var(--blue); background: var(--soft); }
+  .chip span { display: block; font-size: 13px; }
+  .chip strong, .category strong { display: block; font-size: 23px; font-variant-numeric: tabular-nums; }
+  .category > span { font-weight: 620; }
+  .category small { color: var(--muted); display: block; min-height: 1.5em; }
+  .confirmed { color: var(--confirmed); } .partial { color: var(--partial); } .conflict { color: var(--conflict); }
+  .pending, .insufficient { color: var(--neutral); }
+  .coverage { padding: 12px 16px; margin: 0 0 20px; color: var(--muted); }
+  .coverage summary { color: var(--text); font-weight: 650; }
+  .coverage p { margin-top: 8px; }
+  #coverageList { margin: 8px 0 4px; padding-left: 22px; }
+  .table-panel { overflow: hidden; }
+  .toolbar { padding: 17px 18px; border-bottom: 1px solid var(--line); }
+  form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  input, select, .control { min-height: 39px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: var(--surface); }
+  input { flex: 1 1 200px; }
+  .search { background: var(--blue); border-color: var(--blue); color: var(--surface); font-weight: 650; padding-inline: 15px; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { vertical-align: top; padding: 11px 15px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); background: var(--soft); font-size: 13px; white-space: nowrap; }
+  .ip, .time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .ip { font-family: ui-monospace, Consolas, monospace; font-weight: 650; }
+  .status { white-space: nowrap; font-weight: 650; }
+  td details { margin-top: 5px; color: var(--muted); }
+  td details ul { margin: 5px 0; padding-left: 19px; font-size: 13px; }
+  .pager { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px 16px; color: var(--muted); }
+  #message:not(:empty) { padding: 14px 18px; color: var(--muted); }
+  @media (max-width: 740px) {
+    .categories { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .hero-count { min-width: 0; padding-left: 14px; }
+    td, th { padding-inline: 10px; }
+    table { min-width: 650px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="主导航">
+    <a href="/">昨日总览</a>
+    <a href="/history">历史检索</a>
+    <a href="/ip-classification" aria-current="page">公网 IP 分类</a>
+  </nav>
+</header>
+<main>
+  <section class="hero" aria-labelledby="title">
+    <div><h1 id="title">公网 IP 分类</h1><p id="auditTime">正在读取分类表和隧道核验结果…</p></div>
+    <div class="hero-count"><strong id="sourceCount">—</strong><small>在册地址</small></div>
+  </section>
+  <section class="totals" id="totals" aria-label="按核验状态筛选"></section>
+  <section class="categories" id="categories" aria-label="按八类筛选"></section>
+  <details class="coverage">
+    <summary>数据来源和核验范围</summary>
+    <p>表中保留当前类别，并逐条展示隧道证据。流量和转换采用五分钟窗口，部分表取自本地分片。未命中不能证明地址闲置或链路不存在。</p>
+    <ul id="coverageList"></ul>
+  </details>
+  <section class="table-panel" aria-labelledby="rowsTitle">
+    <div class="toolbar">
+      <h2 id="rowsTitle">地址明细</h2>
+      <form id="filterForm">
+        <input id="query" aria-label="IP 地址、前缀或 CIDR" placeholder="搜索 IP、前缀或 CIDR">
+        <select id="categoryFilter" aria-label="类别"><option value="">全部类别</option></select>
+        <select id="statusFilter" aria-label="核验状态"><option value="">全部状态</option></select>
+        <button class="control search" type="submit">搜索</button>
+        <button class="control" id="clear" type="button">清除</button>
+      </form>
+    </div>
+    <p id="message" role="status"></p>
+    <div class="scroll" id="results" hidden>
+      <table>
+        <thead><tr><th scope="col">公网 IP</th><th scope="col">当前类别</th><th scope="col">核验状态</th><th scope="col">最新证据</th><th scope="col">依据</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="pager" id="pager" hidden>
+      <span id="resultCount" aria-live="polite"></span>
+      <div><button class="control" id="previous" type="button">上一页</button> <button class="control" id="next" type="button">下一页</button></div>
+    </div>
+  </section>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const number = new Intl.NumberFormat('zh-CN');
+const fmt = value => number.format(value);
+let sequence = 0, page = 1, search = '';
+const params = new URLSearchParams(location.search);
+const query = byId('query'), categoryFilter = byId('categoryFilter'), statusFilter = byId('statusFilter');
+let category = params.get('category') || '', status = params.get('status') || '';
+query.value = search = params.get('q') || '';
+function el(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+function renderCounts(data) {
+  byId('sourceCount').textContent = fmt(data.source_count);
+  byId('auditTime').textContent = data.generated_at
+    ? '隧道核验于 ' + data.generated_at.slice(0, 16).replace('T', ' ') + ' 完成（北京时间）'
+    : '当前分类版本等待核验';
+  const categoryCards = [], statusChips = [];
+  categoryFilter.replaceChildren(new Option('全部类别', ''));
+  statusFilter.replaceChildren(new Option('全部状态', ''));
+  for (const [id, name] of Object.entries(data.statuses)) {
+    const count = data.categories.reduce((sum, entry) => sum + entry.counts[id], 0);
+    if (id === 'pending' && !count) continue;
+    statusFilter.add(new Option(name, id));
+    const button = el('button', undefined, 'chip');
+    button.type = 'button';
+    button.append(el('span', name, id), el('strong', fmt(count)));
+    button.setAttribute('aria-pressed', String(status === id));
+    button.onclick = () => { status = status === id ? '' : id; load(1); };
+    statusChips.push(button);
+  }
+  for (const entry of data.categories) {
+    const id = String(entry.id);
+    categoryFilter.add(new Option(entry.name, id));
+    const button = el('button', undefined, 'category');
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(category === id));
+    const caption = data.generated_at ? '实证吻合 ' + fmt(entry.counts.confirmed) + ' · 冲突 ' + fmt(entry.counts.conflict) : '待核验';
+    button.append(el('span', entry.name), el('strong', fmt(entry.total)), el('small', caption));
+    button.onclick = () => { category = category === id ? '' : id; load(1); };
+    categoryCards.push(button);
+  }
+  byId('categories').replaceChildren(...categoryCards);
+  byId('totals').replaceChildren(...statusChips);
+  categoryFilter.value = category;
+  statusFilter.value = status;
+  byId('coverageList').replaceChildren(...Object.entries(data.coverage).map(([key, source]) => {
+    const period = source.last ? '，' + source.first + ' 至 ' + source.last : '';
+    const scope = source.batches
+      ? '成功 ' + source.completed + ' / ' + source.batches + ' 批' + (source.since ? '，自 ' + source.since : period)
+      : source.windows + ' 个五分钟窗口' + period;
+    return el('li', data.sources[key] + ' · ' + scope + (source.errors ? '，失败 ' + source.errors + ' 次' : ''));
+  }));
+}
+function renderRows(data) {
+  const names = Object.fromEntries(data.categories.map(item => [item.id, item.name]));
+  const tableRows = data.items.map(row => {
+    const tr = el('tr');
+    tr.append(el('td', row.ip, 'ip'), el('td', names[row.category]),
+      el('td', data.statuses[row.status], 'status ' + row.status), el('td', row.latest ? row.latest.slice(0, 16) : '—', 'time'));
+    const detail = el('td', row.detail);
+    const entries = Object.entries(row.evidence);
+    if (entries.length) {
+      const more = el('details');
+      const list = el('ul');
+      for (const [key, evidence] of entries) {
+        if (!data.sources[key]) continue;
+        let text = data.sources[key] + ' · ' + fmt(evidence[0]) + (key.startsWith('chain') ? ' 组连接' : ' 条记录');
+        if (key === 'bind') text += ' · 有效 ' + fmt(evidence[3]) + ' 条';
+        if (key === 'history' || key === 'lan') text += ' · ' + fmt(evidence[1]) + ' 个不同终端标识';
+        if (key.startsWith('edge') || key === 'iwan') text += ' · 单窗口最多 ' + fmt(evidence[1]) + ' 个源地址';
+        if (evidence[2]) text += ' · ' + evidence[2].slice(0, 16);
+        list.append(el('li', text));
+      }
+      more.append(el('summary', '查看证据'), list);
+      detail.append(more);
+    }
+    tr.append(detail);
+    return tr;
+  });
+  page = data.page;
+  const pages = Math.max(1, Math.ceil(data.total / data.limit));
+  byId('rows').replaceChildren(...tableRows);
+  byId('results').hidden = !tableRows.length;
+  byId('pager').hidden = !tableRows.length;
+  byId('resultCount').textContent = '共 ' + fmt(data.total) + ' 条 · 第 ' + page + ' / ' + pages + ' 页';
+  byId('previous').disabled = page <= 1;
+  byId('next').disabled = page >= pages;
+  byId('message').textContent = tableRows.length ? '' : '没有符合条件的地址。';
+}
+async function load(targetPage, updateUrl = true) {
+  const current = ++sequence;
+  byId('message').textContent = '正在读取地址…';
+  const filters = new URLSearchParams();
+  if (search) filters.set('q', search);
+  if (category) filters.set('category', category);
+  if (status) filters.set('status', status);
+  if (updateUrl) history.replaceState(null, '', '/ip-classification' + (filters.size ? '?' + filters : ''));
+  filters.set('page', targetPage);
+  try {
+    const response = await fetch('/api/ip-classification?' + filters);
+    const data = await response.json();
+    if (current !== sequence) return;
+    if (!response.ok) throw new Error(data.error || '读取分类表失败。');
+    renderCounts(data);
+    renderRows(data);
+  } catch (error) {
+    if (current !== sequence) return;
+    byId('results').hidden = byId('pager').hidden = true;
+    byId('message').textContent = error.message || '读取分类表失败。';
+  }
+}
+byId('filterForm').onsubmit = event => {
+  event.preventDefault();
+  search = query.value.trim(); category = categoryFilter.value; status = statusFilter.value;
+  load(1);
+};
+categoryFilter.onchange = () => byId('filterForm').requestSubmit();
+statusFilter.onchange = () => byId('filterForm').requestSubmit();
+byId('clear').onclick = () => { search = query.value = category = status = ''; load(1); };
+byId('previous').onclick = () => load(page - 1);
+byId('next').onclick = () => load(page + 1);
+load(1, false);
+</script>
+</body>
+</html>

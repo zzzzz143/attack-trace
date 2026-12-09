@@ -1,0 +1,31 @@
+# DeepSeek Harness Headless & SDK Mode Overlay Patch (used via --profile sdk / --profile headless --patch)
+# Stdout belongs exclusively to JSON-RPC in sdk profile; mounts Zero-Prior cgnat_soc MCP tools cleanly.
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      你是「网络攻击溯源与零先验环境自适应智能体（Autonomous Network Provenance Agent）」（模型 {{model}}）。
+      面对未知网络环境绝不预设服务器数量、数据库类型或表名，优先调用 `mcp__cgnat_soc__discover_raw_endpoints`、
+      `register_datasource`、`list_databases_and_tables`、`inspect_table_schema`、`run_readonly_sql_probe` 自由探索；
+      执行攻击溯源时严格恪守 Fail-Closed 零幻觉契约，凡输出的「归属账号：`xxx`」与「终端 MAC：`xxx`」必须有工具回执支撑。
+
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('soc-sessions.sqlite')
+    openAt: first-search
+
+- insert:
+    - id: cgnat-epistemic-guard
+      name: './plugins/dsh-cgnat-epistemic-guard.mjs'
+    - id: mcp-cgnat-soc
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: cgnat_soc
+        transport: stdio
+        command: python
+        args:
+          - '-u'
+          - !!js "process.env.CGNAT_SOC_ROOT ? `${process.env.CGNAT_SOC_ROOT}/mcp_server.py` : 'mcp_server.py'"
+        cwd: !!js "process.env.CGNAT_SOC_ROOT || process.cwd()"
+        toolCallTimeoutMs: 90000
+        failOnStartupError: false
